@@ -34,8 +34,17 @@ jobs:
       matrix: ${{ steps.m.outputs.matrix }}
       par: ${{ steps.m.outputs.par }}
     steps:
+      - uses: actions/checkout@v4
+      # One LKQ login check for the whole run. A rejected HQ login used to be
+      # retried twice by each of the 10 LKQ shards every 30 minutes (lockout risk).
+      - id: lkq
+        continue-on-error: true
+        uses: ./.github/actions/lkq-gate
+        with:
+          hq_sync_token: ${{ secrets.HQ_SYNC_TOKEN }}
       - id: m
         env:
+          LKQ_OK: ${{ steps.lkq.outputs.ok }}
           IDX: ${{ vars.SG_ACCOUNT_INDEX || '0' }}
           CNT: ${{ vars.SG_ACCOUNT_COUNT || '2' }}
           LKQ_N: ${{ vars.SG_LKQ_SHARDS || '20' }}
@@ -52,7 +61,8 @@ jobs:
           import json, os
           idx, cnt = int(os.environ["IDX"]), int(os.environ["CNT"])
           inc = []
-          for sup, n in (("lkq", int(os.environ["LKQ_N"])), ("szekop", int(os.environ["SZ_N"]))):
+          lkq_n = int(os.environ["LKQ_N"]) if os.environ.get("LKQ_OK") == "true" else 0
+          for sup, n in (("lkq", lkq_n), ("szekop", int(os.environ["SZ_N"]))):
               inc += [{"supplier": sup, "shard": f"{i}/{n}"} for i in range(n) if i % cnt == idx]
           if idx == 0:
               inc.append({"supplier": "wurth", "shard": "0/1"})

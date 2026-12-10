@@ -1,0 +1,36 @@
+name: LKQ login gate
+description: One LKQ login check per run (circuit breaker). Skips LKQ when the HQ login is known to be rejected.
+inputs:
+  hq_sync_token:
+    description: "HQ_SYNC_TOKEN secret (to read the LKQ login from HQ)"
+    required: true
+outputs:
+  ok:
+    description: "true when LKQ may be used in this run"
+    value: ${{ steps.gate.outputs.ok }}
+  reason:
+    description: "why (ok, recent-ok, known-bad, rejected, error, missing, disabled)"
+    value: ${{ steps.gate.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    - name: Restore LKQ gate state
+      uses: actions/cache/restore@v4
+      with:
+        path: bot/data/lkq_gate
+        key: lkq-gate-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+        restore-keys: |
+          lkq-gate-
+    - name: LKQ login check
+      id: gate
+      shell: bash
+      env:
+        HQ_SYNC_TOKEN: ${{ inputs.hq_sync_token }}
+        PYTHONUNBUFFERED: "1"
+      run: python3 bot/lkq_login_gate.py
+    - name: Save LKQ gate state
+      if: steps.gate.outputs.changed == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: bot/data/lkq_gate
+        key: lkq-gate-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
