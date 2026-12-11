@@ -63,8 +63,17 @@ jobs:
           HQ_SYNC_TOKEN: ${{ secrets.HQ_SYNC_TOKEN }}
         run: python -m suppliers.hq_credentials lkq szekop wurth
 
+      - name: LKQ login gate
+        id: lkq
+        continue-on-error: true
+        uses: ./.github/actions/lkq-gate
+        with:
+          hq_sync_token: ${{ secrets.HQ_SYNC_TOKEN }}
+
       - name: Prepare + staged heijunka
         env:
+          # LKQ login rejected -> heijunka skips its LKQ jobs and exits 0 (see bot/lkq_login_gate.py)
+          SG_LKQ_DISABLED: ${{ steps.lkq.outputs.ok == 'true' && '0' || '1' }}
           WC_URL: ${{ secrets.WC_URL }}
           HQ_SYNC_TOKEN: ${{ secrets.HQ_SYNC_TOKEN }}
           WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
