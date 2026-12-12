@@ -54,6 +54,9 @@ jobs:
           IDEO_USER: ${{ secrets.IDEO_USER }}
           IDEO_PASSWORD: ${{ secrets.IDEO_PASSWORD }}
           IMPORT_IN_STOCK: "1"
+          # ideo má ~420 variantov; predvolený strop 400 riadkov listingu posledné ~20 nikdy nevidel
+          # (Samuel 12.12.: natiahnuť celé ideo vrátane detailingového náradia). Pro-Tec ostáva na 400.
+          SG_CRAWL_CAP: ${{ matrix.supplier == 'ideo' && '5000' || '400' }}
           SG_IMPORT_BUDGET_S: "12600"
           MODE: ${{ github.event.inputs.mode || (github.event.schedule == '30 0 * * *' && 'full' || 'prices') }}
         run: python bot/supplier_import.py --supplier "${{ matrix.supplier }}" --mode "$MODE" --limit 0
