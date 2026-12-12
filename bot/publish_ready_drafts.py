@@ -182,6 +182,9 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
     _pu = str(meta.get("_sg_price_unit") or "").strip().lower()
     if _pu and _pu not in {"ks", "bal", "mj", "sada", "pár", "par", "kus", "set", "rolka", "role", "rol", "pack"}:
         reasons.append("price_per_unit")
+    elif not _pu and str(meta.get("_sg_supplier") or meta.get("_supplier_source") or "").lower() == "ideo" and int(p.get("id") or 0) > 146983             and re.search(r"\d(?:[.,]\d+)?\s*c?m\s*[×x]\s*\d", name):
+        # nové ideo role (šírka×dĺžka) bez overenej jednotky ceny → radšej nepublikovať (môže ísť o cenu za bm/m²)
+        reasons.append("price_unit_unverified")
     if BULK_RE.search(name):
         reasons.append("bulk_pack")
     if not imgs:
