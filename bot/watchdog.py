@@ -60,7 +60,7 @@ CFG = {
     "repair-tss.yml":           dict(window_h=36, streak=2, redispatch=True, heavy=False, name="Oprava TSS produktov"),
     "refresh-clicked.yml":      dict(window_h=20, streak=3, redispatch=True, heavy=False, name="Obnova klikaných produktov"),
     "daily-site-eval.yml":      dict(window_h=36, streak=2, redispatch=True, heavy=False, name="Denná kontrola webu"),
-    "security-monitor.yml":     dict(window_h=3, streak=4, redispatch=False, heavy=False, name="Bezpečnostný monitor"),
+    "security-monitor.yml":     dict(window_h=30, streak=4, redispatch=False, heavy=False, name="Bezpečnostný monitor"),
     "wurth-catalog-sync.yml":   dict(window_h=8 * D + 8, streak=1, redispatch=True, heavy=True, name="Würth týždenný katalóg"),
     "wurth-photo-backfill.yml": dict(window_h=8 * D + 8, streak=1, redispatch=True, heavy=True, inputs={"apply": "true"}, name="Würth fotky"),
     "reprice-min-profit.yml":   dict(window_h=8 * D + 8, streak=1, redispatch=True, heavy=True, inputs={"args": "--apply"}, name="Kontrola minimálnej marže"),
@@ -164,6 +164,9 @@ def stuck_runs() -> None:
 def check(wf: dict, cfg: dict) -> None:
     f = wf["path"].split("/")[-1]
     name = cfg.get("name", f)
+    if cfg.get("paused"):
+        log(f"{f:30} PAUSED   {cfg['paused']} – bez upozornení")
+        return
     win = timedelta(hours=cfg["window_h"])
     runs = runs_of(wf["id"])
     active = [r for r in runs if r["status"] != "completed"]
@@ -206,7 +209,7 @@ def check(wf: dict, cfg: dict) -> None:
                 log(f"  reštart zlyhal: {e}")
         else:
             return
-    why = ("posledný úspešný beh " + sk(last_ok)) if stale else f"{streak}× po sebe zlyhal"
+    why = (("posledný úspešný beh " + sk(last_ok)) if last_ok else "žiadny úspešný z posledných 40 behov") if stale else f"{streak}× po sebe zlyhal"
     tail = " · automatický reštart nepomohol" if mine else ""
     alert(f, f"Bot {name} zlyhal", f"{why}{tail}. Repo {REPO.split('/')[-1]}.", url)
 
@@ -226,6 +229,10 @@ def keepalive(wfs) -> None:
     log("keepalive: workflowy obnovené (60-dňová neaktivita)")
 
 
+# GitHub spúšťa cron watchdogu (každé 3 h) na tomto účte s oneskorením až ~16 h.
+PEER_STALE_H = 30
+
+
 def peer() -> None:
     p = os.environ.get("SG_PEER_REPO", "").strip()
     if not p:
@@ -237,8 +244,11 @@ def peer() -> None:
         return
     last = next((ts(r["created_at"]) for r in rs if r["conclusion"] == "success"), None)
     log(f"peer watchdog {p}: posledný úspech {sk(last)}")
+    if any(r.get("status") != "completed" for r in rs):
+        log("  peer watchdog práve beží → v poriadku")
+        return
     ref = last or (ts(rs[-1]["created_at"]) if rs else None)  # nový peer: počítaj od jeho prvého behu
-    if ref and NOW - ref > timedelta(hours=14):
+    if ref and NOW - ref > timedelta(hours=PEER_STALE_H):
         alert("watchdog.yml", "Strážca botov v druhom repozitári nebeží",
               f"{p.split('/')[-1]}: posledný úspešný beh {sk(last)}.", f"https://github.com/{p}/actions")
 
