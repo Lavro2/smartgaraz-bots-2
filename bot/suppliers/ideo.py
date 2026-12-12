@@ -441,11 +441,17 @@ class IdeoSupplier(BaseSupplier):
                 gross = round(net * 1.23, 2)
             tier = tds[3].find("span")
             tier_txt = tier.get_text(" ", strip=True) if tier else ""
+            # Jednotka ceny: „od 1 bm“ / „od 1 ks“ … (m², bm = cena za meter → nie je cena za kus)
+            _um = re.search(r"od\s*[\d.,]+\s*([^\s]+)", tier_txt)
+            unit = (_um.group(1).lower().replace("²", "2") if _um else "").strip(".,")
+            dim = (tr.get("data-dimension") or "").strip()
             img = tds[0].find("img")
             img_url = urljoin(BASE, img.get("data-original") or img.get("src") or "") if img else ""
             if not art or gross is None:
                 continue
             name, brand = clean_name(family, vname, spec)
+            if dim and dim.lower() not in name.lower():
+                name = f"{name} {dim}".strip()
             instock = status.lower().startswith("skladom")
             cat = self._category_for(url, f"{family} {vname} {spec}")
             out.append(ProductRaw(
@@ -458,6 +464,7 @@ class IdeoSupplier(BaseSupplier):
                 raw_extra={"_sg_supplier": "ideo", "_sg_supplier_art_no": art, "catalog_url": url,
                            "price_basis": f"ideo dealer {net} € bez DPH / {gross} € s DPH ({tier_txt})",
                            "unit_cost": gross, "stock_text": status, "sg_category_path": cat or [],
+                           "_sg_price_unit": unit, "_sg_dimension": dim,
                            "media_source": "ideo.sk", "media_allowed": "pending"},
             ))
         return out

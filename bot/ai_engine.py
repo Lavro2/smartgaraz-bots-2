@@ -3010,6 +3010,9 @@ def process_product_with_ai(
     extra_raw = product_raw_data.get("raw_extra") if isinstance(product_raw_data.get("raw_extra"), dict) else {}
     if extra_raw.get("_sg_supplier"):
         meta_data.append({"key": "_sg_supplier", "value": str(extra_raw["_sg_supplier"])})
+    for _k in ("_sg_price_unit", "_sg_dimension"):
+        if extra_raw.get(_k):
+            meta_data.append({"key": _k, "value": str(extra_raw[_k])})
     if extra_raw.get("_sg_supplier_art_no"):
         meta_data.append(
             {"key": "_sg_supplier_art_no", "value": str(extra_raw["_sg_supplier_art_no"])}

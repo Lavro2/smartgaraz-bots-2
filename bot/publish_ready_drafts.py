@@ -178,6 +178,10 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
         effective_max = max(effective_max, 6000.0)
     if price > effective_max:
         reasons.append("price_high")
+    # ideo: cena za meter / m² (fólie na metre) nie je cena za kus — nepublikovať, kým sa nerozhodne predaj na metre.
+    _pu = str(meta.get("_sg_price_unit") or "").strip().lower()
+    if _pu and _pu not in {"ks", "bal", "mj", "sada", "pár", "par", "kus", "set", "rolka", "role", "pack"}:
+        reasons.append("price_per_unit")
     if BULK_RE.search(name):
         reasons.append("bulk_pack")
     if not imgs:
@@ -209,7 +213,7 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
         expected = match_keyword_category(
             {"name": name, "sku": sku, "brand": "", "description": ""}
         )
-        cat_names = {(c.get("name") or "").replace("&", "&") for c in cats}
+        cat_names = {(c.get("name") or "").replace("&amp;", "&") for c in cats}
         # Stačí zhoda ľubovoľného uzla v ceste (leaf 5W-30 vs WC „Motorové oleje“)
         # WC default kategória (Auto chémia) bez keyword zhody = vlastne bez kategórie
         if not expected and cat_names <= {"Auto chémia"}:
