@@ -81,6 +81,15 @@ def _lkq_attrs_to_map(raw: Any) -> Dict[str, Any]:
     return normalize_attributes_map(raw)
 
 
+def _lkq_antiforgery_token(html: str) -> str:
+    """ASP.NET anti-forgery token of the mobile login form (LKQ answers HTTP 500 without it, since 2026-12)."""
+    import re as _re
+    form = _re.search(r'<form[^>]+action="/account/logonmobilenow".*?</form>', html or "", _re.S | _re.I)
+    scope = form.group(0) if form else (html or "")
+    tok = _re.search(r'name="__RequestVerificationToken"[^>]*?value="([^"]+)"', scope, _re.I)
+    return tok.group(1) if tok else ""
+
+
 class LkqSupplier(LoginMixin, GenericSupplier):
     name = "lkq"
     base_url = "https://www.lkq.sk"
@@ -147,10 +156,14 @@ class LkqSupplier(LoginMixin, GenericSupplier):
                 LOGGER.info("LKQ: cookie restore zlyhal (%s) — nový login", exc)
         try:
             # 2026-10: GET /account/logonmobilenow = 404 (len POST); session nadviaž cez homepage.
-            self.http.get(self.base_url + "/")
+            home0 = self.http.get(self.base_url + "/")
+            form = {"UserNameM": str(user).strip(), "PasswordM": str(password).strip()}
+            token = _lkq_antiforgery_token(getattr(home0, "text", "") or "")
+            if token:
+                form["__RequestVerificationToken"] = token
             resp = self.http.post(
                 login_url,
-                data={"UserNameM": str(user).strip(), "PasswordM": str(password).strip()},
+                data=form,
                 headers={"Referer": self.base_url + "/", "Origin": self.base_url},
             )
             # AutoKellyE60 cookie dostane aj anonym — úspech = zmizol login formulár / je odhlásenie.

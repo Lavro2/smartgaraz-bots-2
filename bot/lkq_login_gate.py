@@ -30,6 +30,7 @@ import hmac
 import http.cookiejar
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -56,7 +57,7 @@ def _out(**kv: str) -> None:
 
 def _fingerprint(user: str, pwd: str) -> str:
     key = (os.environ.get("HQ_SYNC_TOKEN") or "lkq-gate").encode()
-    return hmac.new(key, f"{user}\0{pwd}".encode(), hashlib.sha256).hexdigest()[:24]
+    return hmac.new(key, f"v2\0{user}\0{pwd}".encode(), hashlib.sha256).hexdigest()[:24]  # v2: anti-forgery fix, forget older "bad" states
 
 
 def _load() -> dict:
@@ -78,8 +79,13 @@ def _login_once(user: str, pwd: str) -> str:
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     ua = {"User-Agent": "smartgaraz-bot"}
     try:
-        opener.open(urllib.request.Request(BASE + "/", headers=ua), timeout=30).read()
-        body = urllib.parse.urlencode({"UserNameM": user.strip(), "PasswordM": pwd.strip()}).encode()
+        home = opener.open(urllib.request.Request(BASE + "/", headers=ua), timeout=30).read().decode("utf-8", "replace")
+        form = {"UserNameM": user.strip(), "PasswordM": pwd.strip()}
+        block = re.search(r'<form[^>]+action="/account/logonmobilenow".*?</form>', home, re.S | re.I)
+        tok = re.search(r'name="__RequestVerificationToken"[^>]*?value="([^"]+)"', block.group(0) if block else home, re.I)
+        if tok:  # LKQ answers HTTP 500 to a login without the anti-forgery token (since 2026-12)
+            form["__RequestVerificationToken"] = tok.group(1)
+        body = urllib.parse.urlencode(form).encode()
         req = urllib.request.Request(
             LOGIN, data=body, method="POST",
             headers={**ua, "Referer": BASE + "/", "Origin": BASE,
