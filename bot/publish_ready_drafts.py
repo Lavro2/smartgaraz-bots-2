@@ -180,7 +180,7 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
         reasons.append("price_high")
     # ideo: cena za meter / m² (fólie na metre) nie je cena za kus — nepublikovať, kým sa nerozhodne predaj na metre.
     _pu = str(meta.get("_sg_price_unit") or "").strip().lower()
-    if _pu and _pu not in {"ks", "bal", "mj", "sada", "pár", "par", "kus", "set", "rolka", "role", "pack"}:
+    if _pu and _pu not in {"ks", "bal", "mj", "sada", "pár", "par", "kus", "set", "rolka", "role", "rol", "pack"}:
         reasons.append("price_per_unit")
     if BULK_RE.search(name):
         reasons.append("bulk_pack")

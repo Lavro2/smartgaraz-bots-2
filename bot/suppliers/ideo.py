@@ -425,6 +425,9 @@ class IdeoSupplier(BaseSupplier):
         table = soup.select_one("table.table-variant")
         if not table:
             return out
+        _hdr = " ".join(x.get_text(" ", strip=True) for x in table.select("thead th") if x.get_text(" ", strip=True).lower().startswith("cena"))
+        _hm = re.search(r"cena za\s*(m\s*2|m²|[^\s]+)", _hdr.lower())
+        hdr_unit = re.sub(r"\s+", "", _hm.group(1)).replace("²", "2") if _hm else ""
         for tr in table.select("tbody tr[data-search-string]"):
             tds = tr.find_all("td")
             if len(tds) < 4:
@@ -443,7 +446,7 @@ class IdeoSupplier(BaseSupplier):
             tier_txt = tier.get_text(" ", strip=True) if tier else ""
             # Jednotka ceny: „od 1 bm“ / „od 1 ks“ … (m², bm = cena za meter → nie je cena za kus)
             _um = re.search(r"od\s*[\d.,]+\s*([^\s]+)", tier_txt)
-            unit = (_um.group(1).lower().replace("²", "2") if _um else "").strip(".,")
+            unit = (_um.group(1).lower().replace("²", "2") if _um and not _um.group(1).startswith("€") else "").strip(".,") or hdr_unit
             dim = (tr.get("data-dimension") or "").strip()
             img = tds[0].find("img")
             img_url = urljoin(BASE, img.get("data-original") or img.get("src") or "") if img else ""
