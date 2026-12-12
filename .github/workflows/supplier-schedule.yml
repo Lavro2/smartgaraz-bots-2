@@ -24,6 +24,10 @@ on:
         description: "ideo shardy pre full (napr. 0 = len prvý, all = všetky)"
         required: false
         default: "all"
+      skip_tree:
+        description: "yes = nepreskúmavať strom ideo (použije sa uložený seed v repo)"
+        required: false
+        default: "no"
 
 env:
   # Public repo: logs are world-readable → redact purchase prices, margins,
@@ -33,7 +37,7 @@ env:
 
 jobs:
   ideo-tree:
-    if: (github.event_name == 'schedule' && github.event.schedule == '30 0 * * *') || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'full')
+    if: (github.event_name == 'schedule' && github.event.schedule == '30 0 * * *') || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'full' && github.event.inputs.skip_tree != 'yes')
     runs-on: ubuntu-latest
     timeout-minutes: 130
     steps:
