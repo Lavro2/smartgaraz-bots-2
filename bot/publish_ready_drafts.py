@@ -174,6 +174,8 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
         effective_max = max(1500.0, max_price)
     else:
         effective_max = max_price
+    if str(meta.get("_sg_supplier") or meta.get("_supplier_source") or "").lower() == "ideo":
+        effective_max = max(effective_max, 6000.0)
     if price > effective_max:
         reasons.append("price_high")
     if BULK_RE.search(name):
@@ -207,16 +209,13 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
         expected = match_keyword_category(
             {"name": name, "sku": sku, "brand": "", "description": ""}
         )
-        cat_names = {(c.get("name") or "").replace("&amp;", "&") for c in cats}
+        cat_names = {(c.get("name") or "").replace("&", "&") for c in cats}
         # Stačí zhoda ľubovoľného uzla v ceste (leaf 5W-30 vs WC „Motorové oleje“)
         # WC default kategória (Auto chémia) bez keyword zhody = vlastne bez kategórie
         if not expected and cat_names <= {"Auto chémia"}:
             reasons.append("no_cat")
-        _ideo_tree = str(meta.get("_sg_supplier") or meta.get("_supplier_source") or "").lower() == "ideo" and not (
-            cat_names & {"Detailingové náradie", "Chémia pre fólie & PPF", "Mikrovlákno & utierky",
-                         "Exteriér & umývanie", "Leštenie & vosky"})
-        if _ideo_tree:
-            expected = None  # ideo.sk: kategória je explicitná z ideo stromu, nie keyword odhad
+        if str(meta.get("_sg_supplier") or meta.get("_supplier_source") or "").lower() == "ideo":
+            expected = None  # ideo.sk: kategória je explicitná (ideo strom / pravidlá), nie keyword odhad
         if expected and not any(
             (node in cat_names) or any(node in c or c in node for c in cat_names)
             for node in expected
@@ -241,7 +240,8 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
     try:
         from oe_publish_rule import needs_oe, has_oe_numbers
 
-        if needs_oe(name, meta) and not has_oe_numbers(meta, sku):
+        _is_ideo = str(meta.get("_sg_supplier") or meta.get("_supplier_source") or "").lower() == "ideo"
+        if not _is_ideo and needs_oe(name, meta) and not has_oe_numbers(meta, sku):
             reasons.append("no_oe")
     except Exception:
         pass
