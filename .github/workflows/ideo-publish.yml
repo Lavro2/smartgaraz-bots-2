@@ -1,0 +1,33 @@
+name: ideo publish drafts
+# Zverejní ideo koncepty, ktoré spĺňajú QA pravidlá (bez ohľadu na min-id). Ručne alebo po nočnom importe.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "40 5 * * *"   # po nočných shardoch
+
+env:
+  SG_PUBLIC_LOGS: "1"
+  PYTHONPATH: ${{ github.workspace }}/bot/public_ci
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: ideo-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bot/requirements.txt
+      - run: pip install -r bot/requirements.txt
+      - name: Publish ideo drafts
+        env:
+          WC_URL: ${{ secrets.WC_URL }}
+          WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
+          WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+          HQ_SYNC_TOKEN: ${{ secrets.HQ_SYNC_TOKEN }}
+        run: python bot/publish_ready_drafts.py --limit 0 --supplier ideo --sleep 0.2
