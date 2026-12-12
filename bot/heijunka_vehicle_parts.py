@@ -1126,6 +1126,10 @@ def main() -> int:
             row["error"] = str(exc)
             if not args.dry_run:
                 failed[key] = {"at": datetime.now(timezone.utc).isoformat(), "error": str(exc)}
+                # LKQ has no such engine for the model: a data gap, retrying every night never helps.
+                if "Žiadny motor pre" in str(exc) or "no engine" in str(exc):
+                    failed[key]["permanent"] = True
+                    row["permanent"] = True
         results.append(row)
         _save_state(state)
         time.sleep(0.3)
@@ -1155,6 +1159,9 @@ def main() -> int:
     # Heijunka: jeden padnutý leaf (napr. chýbajúca LKQ kategória) nemá zabíjať večer.
     ok_n = sum(1 for r in results if r.get("ok"))
     if not results or ok_n > 0:
+        return 0
+    # Only "LKQ has no such engine" gaps (marked permanent, never retried) are not a run failure.
+    if all(r.get("permanent") for r in results if not r.get("ok")):
         return 0
     return 1
 
