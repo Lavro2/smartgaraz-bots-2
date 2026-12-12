@@ -13,11 +13,14 @@ Tempo: ≥1,5 s medzi požiadavkami, žiadne obchádzanie ochrán.
 from __future__ import annotations
 
 import html as _html
+import json
 import os
 import re
 import time
+import zlib
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -34,6 +37,90 @@ SEEDS = (
     "/prislusenstvo/pomocky-rozne/",
 )
 L1 = "Autokozmetika & Detail"
+
+# ---------------------------------------------------------------------------
+# Celý sortiment ideo.sk (Samuel 12.12.2026: "natiahnuť celé ideo, všetky kategórie").
+# Strom kategórií sa zostaví crawlom listingov (build_tree, so stránkovaním) a uloží do JSON
+# (resumable). Rodina → najkonkrétnejší listing (najmenší) → WC cesta cez LIST_RULES.
+# Legacy seed kategórie (detailing/chémia/náradie) ostávajú na pôvodných pravidlách RULES.
+# ---------------------------------------------------------------------------
+PARENT = "Fólie, pásky a reklama"
+AF = "Autofólie & PPF"
+G_TOOLS = "Príslušenstvo a pomôcky"
+TREE_SEED = Path(__file__).resolve().parent.parent / "data" / "ideo_tree_seed.json"
+LEGACY_LISTS = (
+    "/carwrap-a-tuning/autokozmetika/", "/prislusenstvo/chemia-a-cistenie/",
+    "/prislusenstvo/aplikacne-nastroje/", "/yellotools/", "/prislusenstvo/rezanie/",
+    "/prislusenstvo/pomocky-rozne/",
+)
+# (prefix listingu, [L1, L2]) — prvé zhodné vyhráva; L3 = názov listingu (ak je hlbší než L2).
+LIST_RULES: Tuple[Tuple[str, List[str]], ...] = (
+    ("/carwrap-a-tuning/folie-pre-celoolepy/", [AF, "Wrap fólie"]),
+    ("/carwrap-a-tuning/folie-pre-ochranu-laku/", [AF, "PPF fólie"]),
+    ("/cys-tpu/", [AF, "PPF fólie"]),
+    ("/carwrap-a-tuning/folie-solarne-pre-auto/", [AF, "Autofólie na okná"]),
+    ("/ochranne-pre-auta/", [AF, "Autofólie na okná"]),
+    ("/carwrap-a-tuning/speciality/", [AF, "Špeciality pre autofólie"]),
+    ("/carwrap-a-tuning/", [AF, "Špeciality pre autofólie"]),
+    ("/prislusenstvo/nazehlovanie/", [PARENT, "Nažehlovanie"]),
+    ("/prislusenstvo/vzorkovniky/", [PARENT, "Vzorkovníky"]),
+    ("/prislusenstvo/solarky/", [PARENT, G_TOOLS]),
+    ("/prislusenstvo/", [PARENT, G_TOOLS]),
+    ("/folie-pre-tlac/", [PARENT, "Fólie pre tlač"]), ("/tlacove-folie/", [PARENT, "Fólie pre tlač"]),
+    ("/kratkodobe-kanalikove/", [PARENT, "Fólie pre tlač"]), ("/strednodobe-kanalikove/", [PARENT, "Fólie pre tlač"]),
+    ("/promo-kity/", [PARENT, "Fólie pre tlač"]), ("/metalicke-", [PARENT, "Fólie pre tlač"]),
+    ("/folie-neonove-", [PARENT, "Fólie pre tlač"]), ("/folie-do-mrazov/", [PARENT, "Fólie pre tlač"]),
+    ("/magneticke-materialy/", [PARENT, "Fólie pre tlač"]),
+    ("/rezana-reklama/", [PARENT, "Rezaná reklama"]),
+    ("/svetelna-reklama/", [PARENT, "Svetelná reklama"]), ("/folie-translucentne/", [PARENT, "Svetelná reklama"]),
+    ("/laminacie/", [PARENT, "Laminácie"]), ("/antigraffity/", [PARENT, "Laminácie"]),
+    ("/nazehlovanie/", [PARENT, "Nažehlovanie"]),
+    ("/pasky-a-lepidla/", [PARENT, "Pásky a lepidlá"]), ("/elektro", [PARENT, "Pásky a lepidlá"]),
+    ("/vyznacovacie-pasky/", [PARENT, "Pásky a lepidlá"]), ("/protismykove-pasky/", [PARENT, "Pásky a lepidlá"]),
+    ("/bumpony/", [PARENT, "Pásky a lepidlá"]), ("/3m-scotchlok/", [PARENT, "Pásky a lepidlá"]),
+    ("/kontaktne-pruziny/", [PARENT, "Pásky a lepidlá"]), ("/remienky-a-zakladne/", [PARENT, "Pásky a lepidlá"]),
+    ("/architektura/", [PARENT, "Architektúra a sklo"]), ("/solarne-bezpecnostne/", [PARENT, "Architektúra a sklo"]),
+    ("/bezpecnostne-", [PARENT, "Architektúra a sklo"]), ("/spektralne-selektivne-", [PARENT, "Architektúra a sklo"]),
+    ("/ochranne-folie/", [PARENT, "Architektúra a sklo"]), ("/anti-graffiti/", [PARENT, "Architektúra a sklo"]),
+    ("/neutralne/", [PARENT, "Architektúra a sklo"]), ("/speciality/", [PARENT, "Architektúra a sklo"]),
+    ("/solar-prislusenstvo/", [PARENT, "Architektúra a sklo"]), ("/folia-proti-vtakom/", [PARENT, "Architektúra a sklo"]),
+    ("/plexiskla/", [PARENT, "Architektúra a sklo"]),
+    ("/vystrazne-materialy/", [PARENT, "Reflexné a výstražné materiály"]),
+    ("/reflexne-prizmaticke-folie/", [PARENT, "Reflexné a výstražné materiály"]),
+    ("/banner-", [PARENT, "Banner a textil"]), ("/prislusenstvo-na-banner/", [PARENT, "Banner a textil"]),
+    ("/displej", [PARENT, "Displej a POP-UP"]),
+    ("/doskove-materialy/", [PARENT, "Doskové materiály"]),
+    ("/papier-a-harky/", [PARENT, "Papier a hárky"]),
+    ("/hardware", [PARENT, "Hardware a atramenty"]), ("/atramenty-sts/", [PARENT, "Hardware a atramenty"]),
+    ("/udrzba-prislusenstvo/", [PARENT, "Hardware a atramenty"]),
+    ("/respiratory-a-ochranne-filtre/", [PARENT, G_TOOLS]), ("/balenie/", [PARENT, G_TOOLS]),
+)
+FALLBACK_PATH = [PARENT, "Ostatné z ideo"]
+# Hlavné (L1 listingy) = ich vlastný názov sa do cesty nepridáva ako L3.
+L1_LISTS = {"/rezana-reklama/", "/svetelna-reklama/", "/laminacie/", "/nazehlovanie/", "/pasky-a-lepidla/",
+            "/architektura/", "/doskove-materialy/", "/papier-a-harky/", "/displej-a-pop-up/", "/prislusenstvo/",
+            "/carwrap-a-tuning/", "/tlacove-folie/", "/solarne-bezpecnostne/", "/vystrazne-materialy/",
+            "/hardware-atrament/", "/elektro/", "/folie-pre-tlac/"}
+
+
+def list_category(list_path: str, list_h1: str) -> List[str]:
+    """WC cesta (max 3 úrovne) pre rodinu, ktorej najkonkrétnejší listing je list_path."""
+    base = None
+    for prefix, path in LIST_RULES:
+        if list_path.startswith(prefix):
+            base = list(path)
+            break
+    if base is None:
+        base = list(FALLBACK_PATH)
+    h1 = re.sub(r"\s+", " ", (list_h1 or "")).strip()
+    if h1 and list_path not in L1_LISTS and h1.lower() != base[-1].lower() and len(base) == 2:
+        base.append(h1)
+    return base
+
+
+def shard_of(key: str, n: int) -> int:
+    return zlib.crc32(key.encode("utf-8")) % max(1, n)
+
 # Poradie = priorita. Bez zhody → žiadna kategória (žiadny fallback).
 RULES: Tuple[Tuple[str, str], ...] = (
     # Náradie na odstraňovanie fólií/emblémov (nie chémia) — pred „odstraňovač“ v chémii.
@@ -105,6 +192,8 @@ class IdeoSupplier(BaseSupplier):
         self.http.delay = max(float(getattr(self.http, "delay", 0) or 0), float(os.getenv("IDEO_DELAY", "1.5")))
         self._logged_in = False
         self._page_cache: Dict[str, str] = {}
+        self._fam_info: Dict[str, dict] = {}
+        self._tree_loaded = False
 
     # ------------------------------------------------------------ login
     def ensure_login(self) -> bool:
@@ -135,9 +224,147 @@ class IdeoSupplier(BaseSupplier):
         j = h.find("ideo s.r.o., Vajnorská", i)
         return h[i:j] if i >= 0 else ""
 
+    # ------------------------------------------------------------ strom (celý sortiment)
+    def _fetch_nocache(self, path: str, tries: int = 4) -> Optional[str]:
+        url = urljoin(BASE, path)
+        for i in range(tries):
+            try:
+                return self.http.get(url).text or ""
+            except Exception as exc:  # ideo.sk občas timeoutuje → opakuj s pauzou
+                print(f"[ideo] {path}: {str(exc)[:80]} (pokus {i + 1}/{tries})", flush=True)
+                time.sleep(3 * (i + 1))
+        return None
+
+    @staticmethod
+    def _h1(h: str) -> str:
+        m = re.search(r"<h1[^>]*>(.*?)</h1>", h, re.S)
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(1))).strip() if m else ""
+
+    @staticmethod
+    def _list_links(h: str) -> List[str]:
+        """Rodiny (produktové karty) na jednej strane listingu."""
+        i = h.find('id="snippet-productList-list"')
+        seg = h[i:] if i >= 0 else ""
+        return list(dict.fromkeys(re.findall(r'<h2><a href="(/[a-z0-9][^"#?]*)"', seg)))
+
+    def list_families(self, path: str, max_pages: int = 400):
+        """(h1, [rodiny]) — všetky strany listingu (?productList-vp-page=N)."""
+        h = self._fetch_nocache(path)
+        if h is None:
+            return None, None
+        fams = self._list_links(h)
+        seen = set(fams)
+        n = 2
+        while n <= max_pages:
+            hp = self._fetch_nocache(f"{path}?productList-vp-page={n}&do=productList-vp-change")
+            if hp is None:
+                break
+            new = [l for l in self._list_links(hp) if l not in seen]
+            if not new:
+                break
+            seen.update(new)
+            fams += new
+            n += 1
+        return self._h1(h), fams
+
+    def build_tree(self, state_path: str, out_path: str, deadline_ts: Optional[float] = None) -> bool:
+        """Crawl všetkých listingov ideo.sk (so stránkovaním). Resumable: stav sa ukladá po každom listingu.
+        True = hotovo, False = prerušené (deadline) — ďalší beh pokračuje."""
+        self.ensure_login()
+        skip = ("/nakupny-kosik", "/porovnat", "/moj-ucet", "/aktuality", "/assets", "/css", "/ako-s-nami",
+                "/ceny-dopravy", "/kontakt", "/mapa", "/o-nas", "/obchodne")
+        sp = Path(state_path)
+        st = json.loads(sp.read_text("utf-8")) if sp.exists() else {}
+        st.setdefault("lists", {})
+        if not st.get("todo"):
+            if st.get("todo") is None:
+                home = self._fetch_nocache("/") or ""
+                roots = sorted({l for l in re.findall(r'href="(/[a-z0-9][^"#?]*)"', home)
+                                if not l.endswith(".html") and not l.startswith(skip) and l.endswith("/")})
+                st["todo"] = roots
+        todo: List[str] = st["todo"]
+        while todo:
+            if deadline_ts and time.time() > deadline_ts:
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text(json.dumps(st, ensure_ascii=False), "utf-8")
+                print(f"[ideo] strom: prerušené, zostáva {len(todo)} listingov", flush=True)
+                return False
+            path = todo.pop(0)
+            if path in st["lists"]:
+                continue
+            h1, fams = self.list_families(path)
+            if fams is None:
+                st["lists"][path] = {"h1": "", "fams": [], "err": 1}
+            else:
+                st["lists"][path] = {"h1": h1, "fams": fams}
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text(json.dumps(st, ensure_ascii=False), "utf-8")
+        # rodina → najkonkrétnejší (najmenší) listing
+        size = {p: len(v["fams"]) for p, v in st["lists"].items()}
+        fam: Dict[str, dict] = {}
+        for p, v in st["lists"].items():
+            for f in v["fams"]:
+                cur = fam.get(f)
+                if cur is None or (size[p], -len(p)) < (size[cur["list"]], -len(cur["list"])):
+                    fam[f] = {"list": p, "legacy": cur["legacy"] if cur else False}
+                if p.startswith(LEGACY_LISTS):
+                    fam[f]["legacy"] = True
+        out = {"built": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "lists": {p: {"h1": v["h1"], "n": size[p]} for p, v in st["lists"].items()},
+               "families": fam}
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_path).write_text(json.dumps(out, ensure_ascii=False), "utf-8")
+        print(f"[ideo] strom hotový: {len(st['lists'])} listingov, {len(fam)} rodín", flush=True)
+        return True
+
+    def load_tree(self) -> bool:
+        if self._tree_loaded:
+            return bool(self._fam_info)
+        self._tree_loaded = True
+        for cand in (os.getenv("SG_IDEO_TREE", ""), str(TREE_SEED)):
+            if cand and Path(cand).exists():
+                try:
+                    d = json.loads(Path(cand).read_text("utf-8"))
+                    lists = d.get("lists") or {}
+                    for f, info in (d.get("families") or {}).items():
+                        info = dict(info)
+                        info["h1"] = (lists.get(info["list"]) or {}).get("h1", "")
+                        self._fam_info[f] = info
+                    print(f"[ideo] strom načítaný z {cand}: {len(self._fam_info)} rodín", flush=True)
+                    return True
+                except Exception as exc:
+                    print(f"[ideo] strom {cand} nečitateľný: {exc}", flush=True)
+        return False
+
+    def _tree_urls(self) -> List[str]:
+        """Rodiny celého sortimentu (shard podľa SG_IDEO_SHARD=i/N). Poradie: autofólie/legacy, potom zvyšok."""
+        if not self.load_tree():
+            return []
+        shard = os.getenv("SG_IDEO_SHARD", "").strip()
+        i = n = 0
+        if "/" in shard:
+            try:
+                i, n = (int(x) for x in shard.split("/", 1))
+            except ValueError:
+                i = n = 0
+
+        def prio(f: str) -> Tuple[int, str]:
+            info = self._fam_info[f]
+            lp = info["list"]
+            return (0 if info.get("legacy") else 1 if lp.startswith(("/carwrap-a-tuning/", "/cys-tpu/", "/ochranne-pre-auta/")) else 2, f)
+
+        fams = sorted(self._fam_info, key=prio)
+        if n > 1:
+            fams = [f for f in fams if shard_of(f, n) == i]
+        return [urljoin(BASE, f) for f in fams]
+
     # ------------------------------------------------------------ crawl
     def discover_product_urls(self, limit: Optional[int] = None) -> List[str]:
         self.ensure_login()
+        if os.getenv("SG_IDEO_FULL", "1") != "0":
+            urls = self._tree_urls()
+            if urls:
+                return urls[:limit] if limit else urls
         seen, out = set(), []
         stack = [(s, 0) for s in SEEDS]
         while stack:
@@ -176,6 +403,14 @@ class IdeoSupplier(BaseSupplier):
             return next((p for p in v if p.sku == f"IDEO-{art}"), None)
         return v[0] if len(v) == 1 else None
 
+    def _category_for(self, url: str, text: str) -> Optional[List[str]]:
+        info = self._fam_info.get(urlparse(url).path) if self._fam_info else None
+        if info is None:
+            return ideo_category(text)
+        if info.get("legacy"):
+            return ideo_category(text) or [PARENT, G_TOOLS]
+        return list_category(info["list"], info.get("h1", ""))
+
     def parse_variants(self, url: str) -> List[ProductRaw]:
         url = url.split("#", 1)[0]
         h = self._get(url)
@@ -212,7 +447,7 @@ class IdeoSupplier(BaseSupplier):
                 continue
             name, brand = clean_name(family, vname, spec)
             instock = status.lower().startswith("skladom")
-            cat = ideo_category(f"{family} {vname} {spec}")
+            cat = self._category_for(url, f"{family} {vname} {spec}")
             out.append(ProductRaw(
                 name=name, source="ideo", supplier_url=f"{url}#{art}", sku=f"IDEO-{art}", brand=brand,
                 description=desc, short_description=desc[:240], cost_price=f"{gross:.2f}",

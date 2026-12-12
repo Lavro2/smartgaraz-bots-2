@@ -212,6 +212,11 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
         # WC default kategória (Auto chémia) bez keyword zhody = vlastne bez kategórie
         if not expected and cat_names <= {"Auto chémia"}:
             reasons.append("no_cat")
+        _ideo_tree = str(meta.get("_sg_supplier") or meta.get("_supplier_source") or "").lower() == "ideo" and not (
+            cat_names & {"Detailingové náradie", "Chémia pre fólie & PPF", "Mikrovlákno & utierky",
+                         "Exteriér & umývanie", "Leštenie & vosky"})
+        if _ideo_tree:
+            expected = None  # ideo.sk: kategória je explicitná z ideo stromu, nie keyword odhad
         if expected and not any(
             (node in cat_names) or any(node in c or c in node for c in cat_names)
             for node in expected

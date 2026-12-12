@@ -56,7 +56,14 @@ CATEGORY_TREE: Dict[str, List[str]] = {
         "Komfort & doplnky", "Inštalačný materiál",
     ],
     "Autofólie & PPF": [
-        "Autofólie na okná", "PPF fólie",
+        "Autofólie na okná", "PPF fólie", "Wrap fólie", "Špeciality pre autofólie",
+    ],
+    # ideo.sk — celý sortiment mimo áut (Samuel 12.12.2026): zrkadlí strom ideo; 3. úroveň = listing ideo.
+    "Fólie, pásky a reklama": [
+        "Fólie pre tlač", "Rezaná reklama", "Svetelná reklama", "Laminácie", "Nažehlovanie",
+        "Pásky a lepidlá", "Architektúra a sklo", "Reflexné a výstražné materiály", "Banner a textil",
+        "Displej a POP-UP", "Doskové materiály", "Papier a hárky", "Hardware a atramenty",
+        "Príslušenstvo a pomôcky", "Vzorkovníky", "Ostatné z ideo",
     ],
     "Dielenská chémia & Údržba": [
         "Čističe bŕzd & Odmasťovače",
@@ -1193,10 +1200,19 @@ def _all_paths_index() -> List[List[str]]:
     return paths
 
 
+IDEO_MAIN = "Fólie, pásky a reklama"
+
+
 def sanitize_category_path(path: List[str]) -> List[str]:
     cleaned = [str(p).strip() for p in path if p and str(p).lower() not in ("null", "none", "")]
     if not cleaned:
         return ["Náhradné diely", "Filtre"]
+
+    # ideo.sk strom: L1+L2 sú pevné (CATEGORY_TREE), L3 = názov listingu ideo → zachovať (nie remap na diely).
+    if cleaned[0].lower() == IDEO_MAIN.lower():
+        subs = CATEGORY_TREE[IDEO_MAIN]
+        sub = next((x for x in subs if len(cleaned) > 1 and x.lower() == cleaned[1].lower()), "Ostatné z ideo")
+        return [IDEO_MAIN, sub] + ([cleaned[2]] if len(cleaned) > 2 and cleaned[2] else [])
 
     # Exact path match (2 alebo 3 úrovne)
     for known in _all_paths_index():

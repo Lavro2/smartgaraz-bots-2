@@ -1,6 +1,10 @@
 name: Supplier schedule (ideo + Pro-Tec + TSS)
 # Repo B vlastní ideo a Pro-Tec. Noc: full import (len koncepty, skip existujúce SKU).
 # Deň: ceny + sklad existujúcich produktov. HQ load guard (shop_guard) platí.
+# ideo: CELÝ sortiment ideo.sk (Samuel 12.12.2026). Noc: job ideo-tree zostaví strom kategórií
+# (listingy + stránkovanie, resumable) a 4 shardy (SG_IDEO_SHARD=i/4) importujú rodiny
+# crc32(url) % 4 — každý shard má vlastný časový rozpočet; nedokončené pokračuje ďalšia noc
+# (skip existujúcich SKU). Ceny/sklad (prices) beží len na sharde 0 (ide cez všetky SKU z HQ).
 on:
   schedule:
     - cron: "30 0 * * *"        # 02:30 SK (leto) — full
@@ -12,6 +16,14 @@ on:
         description: "full | prices"
         required: false
         default: "prices"
+      limit:
+        description: "Max produktov na beh/shard (0 = všetko; pre skúšobnú dávku napr. 40)"
+        required: false
+        default: "0"
+      shards:
+        description: "ideo shardy pre full (napr. 0 = len prvý, all = všetky)"
+        required: false
+        default: "all"
 
 env:
   # Public repo: logs are world-readable → redact purchase prices, margins,
@@ -20,17 +32,10 @@ env:
   PYTHONPATH: ${{ github.workspace }}/bot/public_ci
 
 jobs:
-  run:
-    if: github.event.schedule != '45 1 * * *'
+  ideo-tree:
+    if: (github.event_name == 'schedule' && github.event.schedule == '30 0 * * *') || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'full')
     runs-on: ubuntu-latest
-    timeout-minutes: 240
-    concurrency:
-      group: supplier-import-${{ matrix.supplier }}
-      cancel-in-progress: false
-    strategy:
-      fail-fast: false
-      matrix:
-        supplier: [ideo, pro-tec]
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,13 +44,86 @@ jobs:
           cache: pip
           cache-dependency-path: bot/requirements.txt
       - run: pip install -r bot/requirements.txt
-      - name: Restore price cursor
+      - name: Restore tree state
         uses: actions/cache/restore@v4
         with:
           path: .sg_state
-          key: sg-state-${{ github.workflow }}-${{ github.job }}-${{ matrix.supplier || 'one' }}-${{ github.run_id }}
-          restore-keys: sg-state-${{ github.workflow }}-${{ github.job }}-${{ matrix.supplier || 'one' }}-
+          key: ideo-tree-state-${{ github.run_id }}
+          restore-keys: ideo-tree-state-
+      - name: Build ideo tree
+        env:
+          IDEO_USER: ${{ secrets.IDEO_USER }}
+          IDEO_PASSWORD: ${{ secrets.IDEO_PASSWORD }}
+        run: python bot/ideo_tree.py
+      - name: Save tree state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .sg_state
+          key: ideo-tree-state-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ideo-tree
+          path: bot/data/ideo_tree.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  run:
+    needs: ideo-tree
+    if: ${{ !cancelled() && github.event.schedule != '45 1 * * *' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    concurrency:
+      group: supplier-import-${{ matrix.sid }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {supplier: ideo, shard: "0/4", sid: ideo}
+          - {supplier: ideo, shard: "1/4", sid: ideo-s1}
+          - {supplier: ideo, shard: "2/4", sid: ideo-s2}
+          - {supplier: ideo, shard: "3/4", sid: ideo-s3}
+          - {supplier: pro-tec, shard: "", sid: pro-tec}
+    steps:
+      - name: Mode
+        run: |
+          MODE="${{ github.event.inputs.mode || (github.event.schedule == '30 0 * * *' && 'full' || 'prices') }}"
+          echo "MODE=$MODE" >> "$GITHUB_ENV"
+          SH="${{ matrix.shard }}"
+          ONLY="${{ github.event.inputs.shards || 'all' }}"
+          SKIP=0
+          # ceny/sklad ideo = jeden job (shard 0); shardy 1–3 len pri full
+          if [ "$MODE" = "prices" ] && [ "${{ matrix.supplier }}" = "ideo" ] && [ "$SH" != "0/4" ]; then SKIP=1; fi
+          # ručný full len na vybraný shard
+          if [ "$MODE" = "full" ] && [ "${{ matrix.supplier }}" = "ideo" ] && [ "$ONLY" != "all" ] && [ "$SH" != "$ONLY/4" ]; then SKIP=1; fi
+          echo "SKIP=$SKIP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        if: env.SKIP != '1'
+      - uses: actions/setup-python@v5
+        if: env.SKIP != '1'
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bot/requirements.txt
+      - if: env.SKIP != '1'
+        run: pip install -r bot/requirements.txt
+      - name: Download ideo tree
+        if: env.SKIP != '1' && matrix.supplier == 'ideo' && env.MODE == 'full'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ideo-tree
+          path: ideo-tree
+      - name: Restore price cursor
+        if: env.SKIP != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: .sg_state
+          key: sg-state-${{ github.workflow }}-${{ github.job }}-${{ matrix.sid }}-${{ github.run_id }}
+          restore-keys: sg-state-${{ github.workflow }}-${{ github.job }}-${{ matrix.sid }}-
       - name: Import
+        if: env.SKIP != '1'
         env:
           WC_URL: ${{ secrets.WC_URL }}
           WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
@@ -53,20 +131,21 @@ jobs:
           HQ_SYNC_TOKEN: ${{ secrets.HQ_SYNC_TOKEN }}
           IDEO_USER: ${{ secrets.IDEO_USER }}
           IDEO_PASSWORD: ${{ secrets.IDEO_PASSWORD }}
-          IMPORT_IN_STOCK: "1"
-          # ideo má ~420 variantov; predvolený strop 400 riadkov listingu posledné ~20 nikdy nevidel
-          # (Samuel 12.12.: natiahnuť celé ideo vrátane detailingového náradia). Pro-Tec ostáva na 400.
+          # ideo: aj „na objednávku“ (Samuel 12.12.: celý sortiment vrátane backorder); Pro-Tec ostáva len skladom
+          IMPORT_IN_STOCK: ${{ matrix.supplier == 'ideo' && '0' || '1' }}
+          # ideo má tisíce variantov; predvolený strop 400 riadkov listingu by väčšinu nikdy nevidel. Pro-Tec ostáva na 400.
           SG_CRAWL_CAP: ${{ matrix.supplier == 'ideo' && '5000' || '400' }}
+          SG_IDEO_SHARD: ${{ matrix.shard }}
+          SG_IDEO_TREE: ${{ github.workspace }}/ideo-tree/ideo_tree.json
           SG_IMPORT_BUDGET_S: "12600"
-          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '30 0 * * *' && 'full' || 'prices') }}
-        run: python bot/supplier_import.py --supplier "${{ matrix.supplier }}" --mode "$MODE" --limit 0
+        run: python bot/supplier_import.py --supplier "${{ matrix.supplier }}" --mode "$MODE" --limit "${{ github.event.inputs.limit || '0' }}"
 
       - name: Save price cursor
-        if: always()
+        if: always() && env.SKIP != '1'
         uses: actions/cache/save@v4
         with:
           path: .sg_state
-          key: sg-state-${{ github.workflow }}-${{ github.job }}-${{ matrix.supplier || 'one' }}-${{ github.run_id }}
+          key: sg-state-${{ github.workflow }}-${{ github.job }}-${{ matrix.sid }}-${{ github.run_id }}
   # TSS Group (tssgroup.sk) — zapnuté až keď repo variable TSS_ENABLED = 1.
   # Noc 03:45 SK full (len koncepty, bez auto-publish), deň ceny + sklad ako ideo.
   tss:
