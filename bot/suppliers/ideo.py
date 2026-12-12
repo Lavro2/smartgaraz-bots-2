@@ -337,7 +337,7 @@ class IdeoSupplier(BaseSupplier):
         return False
 
     def _tree_urls(self) -> List[str]:
-        """Rodiny celého sortimentu (shard podľa SG_IDEO_SHARD=i/N). Poradie: autofólie/legacy, potom zvyšok."""
+        """Rodiny celého sortimentu (shard podľa SG_IDEO_SHARD=i/N). Poradie: autofólie, potom zvyšok nového sortimentu, legacy (už načítané) nakoniec."""
         if not self.load_tree():
             return []
         shard = os.getenv("SG_IDEO_SHARD", "").strip()
@@ -351,7 +351,7 @@ class IdeoSupplier(BaseSupplier):
         def prio(f: str) -> Tuple[int, str]:
             info = self._fam_info[f]
             lp = info["list"]
-            return (0 if info.get("legacy") else 1 if lp.startswith(("/carwrap-a-tuning/", "/cys-tpu/", "/ochranne-pre-auta/")) else 2, f)
+            return (2 if info.get("legacy") else 0 if lp.startswith(("/carwrap-a-tuning/", "/cys-tpu/", "/ochranne-pre-auta/")) else 1, f)
 
         fams = sorted(self._fam_info, key=prio)
         if n > 1:
