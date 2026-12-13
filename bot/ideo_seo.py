@@ -303,6 +303,15 @@ def main():
 
     def one(p):
         nonlocal err
+        try:
+            _one(p)
+        except Exception as e:  # noqa: BLE001
+            with lock:
+                err += 1
+            print("ERR", p["id"], str(e)[:120], flush=True)
+
+    def _one(p):
+        nonlocal err
         g = gmap[p["id"]]
         with lock:
             out.append(g)
