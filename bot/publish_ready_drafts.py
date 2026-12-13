@@ -178,12 +178,29 @@ def qa_reasons(p: dict, max_price: float, require_in_stock: bool = True) -> list
         effective_max = max(effective_max, 6000.0)
     if price > effective_max:
         reasons.append("price_high")
-    # ideo: cena za meter / m² (fólie na metre) nie je cena za kus — nepublikovať, kým sa nerozhodne predaj na metre.
+    # ideo: predaj po metroch (Samuel 13.12.2026: 1 ks = 1 bm / 1 m², zákazník zadá množstvo, rezané na mieru).
+    # Zverejniť len ak je jednotka OVERENÁ na ideo.sk (_sg_unit_verified=1), názov uvádza „cena za 1 bm|m²“
+    # a cena je skutočne cena za 1 jednotku s maržou (ideo cena s DPH × 1,30 nahor na ,90 = pricing.calculate_retail).
     _pu = str(meta.get("_sg_price_unit") or "").strip().lower()
-    if _pu and _pu not in {"ks", "bal", "mj", "sada", "pár", "par", "kus", "set", "rolka", "role", "rol", "pack"}:
+    _is_ideo = str(meta.get("_sg_supplier") or meta.get("_supplier_source") or "").lower() == "ideo"
+    _PIECE = {"ks", "bal", "mj", "sada", "pár", "par", "kus", "set", "rolka", "role", "rol", "pack"}
+    _METRE = {"bm", "m", "m2", "m²"}
+    if _pu in _METRE:
+        _lbl = "m²" if _pu in ("m2", "m²") else "bm"
+        if str(meta.get("_sg_unit_verified") or "") != "1" or f"cena za 1 {_lbl}" not in name.lower():
+            reasons.append("price_per_unit")
+        else:
+            try:
+                from pricing import calculate_retail as _cr
+                _exp = _cr(float(cost_f or 0), supplier="ideo").retail_price if cost_f else 0.0
+            except Exception:  # noqa: BLE001
+                _exp = 0.0
+            if not _exp or abs(price - _exp) > 0.011:
+                reasons.append("unit_price_margin_mismatch")
+    elif _pu and _pu not in _PIECE:
         reasons.append("price_per_unit")
-    elif not _pu and str(meta.get("_sg_supplier") or meta.get("_supplier_source") or "").lower() == "ideo" and int(p.get("id") or 0) > 146983             and re.search(r"\d(?:[.,]\d+)?\s*c?m\s*[×x]\s*\d", name):
-        # nové ideo role (šírka×dĺžka) bez overenej jednotky ceny → radšej nepublikovať (môže ísť o cenu za bm/m²)
+    elif not _pu and _is_ideo and int(p.get("id") or 0) > 146983             and re.search(r"\d(?:[.,]\d+)?\s*c?m\s*[×x]\s*\d", name):
+        # nové ideo role (šírka×dĺžka) bez overenej jednotky ceny → nepublikovať
         reasons.append("price_unit_unverified")
     if BULK_RE.search(name):
         reasons.append("bulk_pack")

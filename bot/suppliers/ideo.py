@@ -179,6 +179,66 @@ def clean_name(family: str, vname: str, spec: str) -> Tuple[str, str]:
     return " ".join(x for x in (family, extra, spec) if x).strip(), (family.split()[0] if family else "")
 
 
+# ---------------------------------------------------------------------------
+# Predaj na metre (Samuel 13.12.2026: „ako ideo – 1 ks = 1 m / 1 m², zákazník zadá množstvo,
+# reže sa na mieru; cena = ideo cena za jednotku + marža podľa existujúceho pravidla“).
+# ---------------------------------------------------------------------------
+_PER_M = {"bm": "bm", "m": "bm", "mb": "bm", "m2": "m²", "m²": "m²"}
+_DIM_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(mm|cm|m)?\s*[×xX]\s*(\d+(?:[.,]\d+)?)\s*(mm|cm|m)?")
+_UNIT_SUFFIX_RE = re.compile(r"\s*[–-]\s*cena za 1 (?:bm|m²)\s*$", re.I)
+
+
+def metre_label(unit: str) -> Optional[str]:
+    """'bm' | 'm²' ak je cena ideo za meter / m², inak None (ks, rolka, bal, mj …)."""
+    return _PER_M.get((unit or "").strip().lower().replace("²", "2"))
+
+
+def _fmt_len(val: str, unit: str) -> str:
+    v = float(val.replace(",", "."))
+    unit = (unit or "m").lower()
+    if unit == "cm" and v < 10:   # ideo preklep „1.52cm“ = 1,52 m
+        unit = "m"
+    txt = (f"{v:.2f}".rstrip("0").rstrip(".")).replace(".", ",")
+    return f"{txt} {unit}"
+
+
+def split_dimension(dim: str) -> Tuple[str, str]:
+    """„1.52m×25m“ → („1,52 m“, „25 m“); neznáme → („“, „“)."""
+    m = _DIM_RE.search(dim or "")
+    if not m:
+        return "", ""
+    w = _fmt_len(m.group(1), m.group(2) or m.group(4) or "m")
+    ln = _fmt_len(m.group(3), m.group(4) or m.group(2) or "m")
+    return w, ln
+
+
+def strip_dimension(name: str, dim: str) -> str:
+    """Odstráň z názvu rozmer role (aj preklepy) a starú príponu ‚cena za 1 …‘."""
+    n = _UNIT_SUFFIX_RE.sub("", name or "").strip()
+    if dim and dim.lower() in n.lower():
+        i = n.lower().rfind(dim.lower())
+        n = (n[:i] + n[i + len(dim):]).strip()
+    else:
+        n = re.sub(r"[\s,]*\d+(?:[.,]\d+)?\s*(?:mm|cm|m)?\s*[×xX]\s*\d+(?:[.,]\d+)?\s*(?:mm|cm|m)?\s*$", "", n).strip()
+    n = re.sub(r",?\s*šírka [\d,]+ (?:mm|cm|m)\s*$", "", n).strip()
+    return n.rstrip(",–- ").strip()
+
+
+def metre_name(name: str, dim: str, label: str) -> str:
+    w, _ = split_dimension(dim)
+    base = strip_dimension(name, dim)
+    return f"{base}, šírka {w} – cena za 1 {label}" if w else f"{base} – cena za 1 {label}"
+
+
+def metre_note(dim: str, label: str) -> str:
+    w, ln = split_dimension(dim)
+    long_l = "bežný meter (bm)" if label == "bm" else "štvorcový meter (m²)"
+    t = f"Predáva sa po metroch: cena je za 1 {long_l}, množstvo = počet {'metrov' if label == 'bm' else 'm²'} (minimum 1), tovar sa reže na mieru z role."
+    if w:
+        t += f" Šírka {w}" + (f", dĺžka role {ln}" if ln else "") + "."
+    return t
+
+
 def _num(s: str) -> Optional[float]:
     m = re.search(r"(\d[\d\s]*[.,]\d{2})", s or "")
     return float(m.group(1).replace(" ", "").replace("\u00a0", "").replace(",", ".")) if m else None
@@ -453,13 +513,18 @@ class IdeoSupplier(BaseSupplier):
             if not art or gross is None:
                 continue
             name, brand = clean_name(family, vname, spec)
-            if dim and dim.lower() not in name.lower():
+            mlabel = metre_label(unit)
+            if mlabel:
+                # cena ideo je za 1 bm / 1 m² → predávame po metroch (1 ks = 1 jednotka), názov to uvádza
+                name = metre_name(name, dim, mlabel)
+                unit = "bm" if mlabel == "bm" else "m2"
+            elif dim and dim.lower() not in name.lower():
                 name = f"{name} {dim}".strip()
             instock = status.lower().startswith("skladom")
             cat = self._category_for(url, f"{family} {vname} {spec}")
             out.append(ProductRaw(
                 name=name, source="ideo", supplier_url=f"{url}#{art}", sku=f"IDEO-{art}", brand=brand,
-                description=desc, short_description=desc[:240], cost_price=f"{gross:.2f}",
+                description=desc, short_description=((metre_note(dim, mlabel) + " ") if mlabel else "") + desc[:240], cost_price=f"{gross:.2f}",
                 stock_status="instock" if instock else "onbackorder",
                 delivery_text="2–3 pracovné dni" if instock else "na objednávku",
                 attributes={"Balenie": spec} if spec else {},
@@ -467,7 +532,7 @@ class IdeoSupplier(BaseSupplier):
                 raw_extra={"_sg_supplier": "ideo", "_sg_supplier_art_no": art, "catalog_url": url,
                            "price_basis": f"ideo dealer {net} € bez DPH / {gross} € s DPH ({tier_txt})",
                            "unit_cost": gross, "stock_text": status, "sg_category_path": cat or [],
-                           "_sg_price_unit": unit, "_sg_dimension": dim,
+                           "_sg_price_unit": unit, "_sg_dimension": dim, "_sg_unit_label": mlabel or "", "_sg_unit_verified": "1" if unit else "",
                            "media_source": "ideo.sk", "media_allowed": "pending"},
             ))
         return out

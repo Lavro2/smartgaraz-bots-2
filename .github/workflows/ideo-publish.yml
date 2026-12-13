@@ -24,6 +24,15 @@ jobs:
           cache: pip
           cache-dependency-path: bot/requirements.txt
       - run: pip install -r bot/requirements.txt
+      - name: Normalize ideo units (sale by metre, verified unit from ideo.sk)
+        env:
+          WC_URL: ${{ secrets.WC_URL }}
+          WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
+          WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+          IDEO_USER: ${{ secrets.IDEO_USER }}
+          IDEO_PASSWORD: ${{ secrets.IDEO_PASSWORD }}
+          IDEO_DELAY: "0.6"
+        run: python bot/ideo_unit_mode.py --apply --report unit_mode_report.json
       - name: Publish ideo drafts
         env:
           WC_URL: ${{ secrets.WC_URL }}
