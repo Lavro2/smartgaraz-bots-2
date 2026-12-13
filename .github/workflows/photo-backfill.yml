@@ -1,0 +1,50 @@
+name: Photo backfill (supplier images)
+# Doplní fotky k produktom bez obrázka z overeného zdroja dodávateľa (meta _sg_pending_image:
+# LKQ content.lkq.cz, TecDoc digital-assets.tecalliance.services). Nikdy cenu, názov ani stav.
+# Každú hodinu ~50 min, šetrne (batch 10 + pauza + shop_guard). Kurzor v cache.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 * * * *"
+concurrency:
+  group: photo-backfill
+  cancel-in-progress: false
+env:
+  SG_PUBLIC_LOGS: "1"
+  PYTHONPATH: ${{ github.workspace }}/bot/public_ci
+jobs:
+  photos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Restore cursor
+        uses: actions/cache/restore@v4
+        with:
+          path: bot/data/photo_backfill_state.json
+          key: photo-backfill-${{ github.run_id }}
+          restore-keys: photo-backfill-
+      - name: Published products
+        env:
+          WC_URL: ${{ secrets.WC_URL }}
+          WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
+          WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+          PYTHONUNBUFFERED: "1"
+        run: python bot/photo_backfill.py --status publish --budget-min 40
+      - name: Drafts (new imports)
+        env:
+          WC_URL: ${{ secrets.WC_URL }}
+          WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
+          WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+          PYTHONUNBUFFERED: "1"
+        run: python bot/photo_backfill.py --status draft --budget-min 8
+      - name: Save cursor
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: bot/data/photo_backfill_state.json
+          key: photo-backfill-${{ github.run_id }}
