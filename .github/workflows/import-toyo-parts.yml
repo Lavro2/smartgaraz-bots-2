@@ -1,0 +1,120 @@
+name: Import toyo-parts.pl (Toyota / Lexus)
+
+on:
+  schedule:
+    # Rýchla synchronizácia skladu každých 6 hodín (1-kusové použité diely sa rýchlo predávajú)
+    - cron: "15 */6 * * *"
+    # Nočný dávkový import nových skladových produktov
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Režim behu (import | sync-stock | dry-run)"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - import
+          - sync-stock
+      limit:
+        description: "Max počet produktov (0 = bez limitu, pre dry-run napr. 10)"
+        required: false
+        default: "0"
+        type: string
+      max_minutes:
+        description: "Časový limit v minútach"
+        required: false
+        default: "65"
+        type: string
+      batch_size:
+        description: "Veľkosť dávky pre atomické uloženie stavu"
+        required: false
+        default: "50"
+        type: string
+
+env:
+  SG_PUBLIC_LOGS: "1"
+  PYTHONPATH: ${{ github.workspace }}/bot/public_ci
+
+jobs:
+  toyo-parts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    concurrency:
+      group: import-toyo-parts
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bot/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r bot/requirements.txt
+
+      - name: Restore toyo-parts state cache
+        uses: actions/cache@v4
+        with:
+          path: bot/data/toyo_parts_state.json
+          key: toyo-parts-state-${{ github.run_id }}
+          restore-keys: |
+            toyo-parts-state-
+
+      - name: Run toyo-parts importer / stock sync
+        env:
+          WC_URL: ${{ secrets.WC_URL }}
+          WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
+          WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+          HQ_SYNC_TOKEN: ${{ secrets.HQ_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          EVENT_NAME="${{ github.event_name }}"
+          SCHEDULE_CRON="${{ github.event.schedule }}"
+          INPUT_MODE="${{ github.event.inputs.mode }}"
+          LIMIT="${{ github.event.inputs.limit }}"
+          MAX_MIN="${{ github.event.inputs.max_minutes }}"
+          BATCH_SIZE="${{ github.event.inputs.batch_size }}"
+
+          LIMIT="${LIMIT:-0}"
+          MAX_MIN="${MAX_MIN:-65}"
+          BATCH_SIZE="${BATCH_SIZE:-50}"
+
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            if [[ "$SCHEDULE_CRON" == "30 2 * * *" ]]; then
+              MODE="import"
+            else
+              MODE="sync-stock"
+            fi
+          else
+            MODE="${INPUT_MODE:-dry-run}"
+          fi
+
+          case "$MODE" in
+            dry-run)
+              DRY_LIMIT="$LIMIT"
+              if [[ "$DRY_LIMIT" == "0" ]]; then DRY_LIMIT="10"; fi
+              python bot/import_toyo_parts.py --mode import --dry-run --limit "$DRY_LIMIT" --output toyo_parts_report.json
+              ;;
+            sync-stock)
+              python bot/import_toyo_parts.py --mode sync-stock --max-minutes "$MAX_MIN" --output toyo_parts_report.json
+              ;;
+            import)
+              python bot/import_toyo_parts.py --mode import --max-minutes "$MAX_MIN" --batch-size "$BATCH_SIZE" --limit "$LIMIT" --output toyo_parts_report.json
+              ;;
+            *)
+              echo "Neznámy režim: $MODE" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Upload run report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: toyo-parts-report-${{ github.run_id }}
+          path: toyo_parts_report.json
+          if-no-files-found: ignore

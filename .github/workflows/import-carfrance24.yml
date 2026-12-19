@@ -1,0 +1,99 @@
+name: Import Carfrance24 (Shoper PL)
+
+on:
+  schedule:
+    # Nočný dávkový import skladových produktov (02:15 UTC = 03:15 CET)
+    - cron: "15 2 * * *"
+    # Pravidelná synchronizácia skladu (každých 6 hodín)
+    - cron: "30 5,11,17,23 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Režim behu (import | sync-stock | dry-run)"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - import
+          - sync-stock
+      limit:
+        description: "Max počet produktov (0 = všetko v rámci max_minutes)"
+        required: false
+        default: "0"
+        type: string
+      max_minutes:
+        description: "Časový limit v minútach"
+        required: false
+        default: "65"
+        type: string
+      start_page:
+        description: "Štartovacia strana (0 = pokračovať zo stavu)"
+        required: false
+        default: "0"
+        type: string
+
+concurrency:
+  group: import-carfrance24
+  cancel-in-progress: false
+
+jobs:
+  carfrance24:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bot/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r bot/requirements.txt
+
+      - name: Restore Carfrance24 state
+        uses: actions/cache@v4
+        with:
+          path: bot/data/carfrance24_state.json
+          key: carfrance24-state-${{ github.run_id }}
+          restore-keys: |
+            carfrance24-state-
+
+      - name: Run Carfrance24 bot
+        env:
+          WC_URL: ${{ secrets.WC_URL }}
+          WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
+          WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+        run: |
+          MODE="${{ inputs.mode }}"
+          LIMIT="${{ inputs.limit || '0' }}"
+          MAX_MINUTES="${{ inputs.max_minutes || '65' }}"
+          START_PAGE="${{ inputs.start_page || '0' }}"
+
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "15 2 * * *" ]; then
+              MODE="import"
+            else
+              MODE="sync-stock"
+            fi
+          fi
+
+          if [ "$MODE" = "dry-run" ]; then
+            if [ "$LIMIT" = "0" ] || [ -z "$LIMIT" ]; then
+              LIMIT="5"
+            fi
+            python bot/import_carfrance24.py \
+              --mode import \
+              --dry-run \
+              --limit "$LIMIT" \
+              --max-minutes "$MAX_MINUTES" \
+              --start-page "$START_PAGE"
+          else
+            python bot/import_carfrance24.py \
+              --mode "$MODE" \
+              --limit "$LIMIT" \
+              --max-minutes "$MAX_MINUTES" \
+              --start-page "$START_PAGE"
+          fi
