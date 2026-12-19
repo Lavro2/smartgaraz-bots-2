@@ -1,25 +1,249 @@
 """Spoločný PL -> SK prekladač názvov autodielov pre toyo-parts.pl a carfrance24.pl.
 
-Poradie spracovania:
-1. Dekódovanie HTML entít a normalizácia bielych znakov / zjavných preklepov.
-2. Viacslovné poľské auto-frázy (najdlhšie / najšpecifickejšie prvé).
-3. Jednotlivé poľské slová (vrátane diakritiky, ASCII variantov a bežných skloňovaní).
-4. Čistenie duplicitných slov, zdvojených smerov (napr. „pravé pravá“, „predný ľavý predný“)
-   a zachovanie veľkých písmen pre skratky (ABS, ESP, FAP, DPF, LED, ŠPZ, OEM, ...).
+Pipeline:
+1. Ochrana OEM čísel, kódov motorov/modelov, značiek a skratiek (placeholdery ZQXnZ).
+2. Plný neurónový strojový preklad PL -> SK (s in-memory + disk cache):
+   - clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=pl&tl=sk
+   - translate.googleapis.com/translate_a/single?client=gtx&sl=pl&tl=sk&dt=t
+   - api.mymemory.translated.net/get?langpair=pl|sk
+   + bezpečný offline fallback na lokálny auto-slovník pri nedostupnosti siete.
+3. Obnovenie chránených tokenov + post-MT auto-glosár (oprava auto-termínov,
+   odstránenie prípadných zvyškových poľských slov a poľskej diakritiky).
+4. Čistenie duplicitných slov, zdvojených smerov (napr. „pravý pravá“),
+   zachovanie skratiek (ABS, ESP, FAP, DPF, LED, ŠPZ, OEM, ...) a pekná slovenčina.
 """
 
 from __future__ import annotations
 
 import html
+import json
+import logging
+import os
 import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+LOG = logging.getLogger("pl_sk_translate")
+
 # ---------------------------------------------------------------------------
-# 1) Viacslovné poľské frázy (regex -> slovenský preklad)
-#    Zoradené od najšpecifickejších / najdlhších.
+# Cache (in-memory + perzistentná disková cache)
+# ---------------------------------------------------------------------------
+_CACHE_PATH = Path(__file__).resolve().parent / "data" / "pl_sk_translate_cache.json"
+_CACHE_LOCK = threading.Lock()
+_MT_CACHE: Dict[str, str] = {}
+_CACHE_LOADED = False
+_CACHE_DIRTY = 0
+
+_POLISH_DIACRITICS_RE = re.compile(r"[łąęśćźżńŁĄĘŚĆŹŻŃ]")
+
+
+def _load_cache() -> None:
+    global _CACHE_LOADED
+    if _CACHE_LOADED:
+        return
+    with _CACHE_LOCK:
+        if _CACHE_LOADED:
+            return
+        try:
+            if _CACHE_PATH.is_file():
+                raw = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        if isinstance(k, str) and isinstance(v, str):
+                            _MT_CACHE[k] = v
+        except Exception:
+            pass
+        _CACHE_LOADED = True
+
+
+def _save_cache(force: bool = False) -> None:
+    global _CACHE_DIRTY
+    with _CACHE_LOCK:
+        if not force and _CACHE_DIRTY < 10:
+            return
+        try:
+            _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = _CACHE_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_MT_CACHE, ensure_ascii=False, indent=0), encoding="utf-8")
+            os.replace(tmp, _CACHE_PATH)
+            _CACHE_DIRTY = 0
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 1) Ochrana OEM čísel, modelov, značiek a skratiek pred strojom MT
+# ---------------------------------------------------------------------------
+_PROTECT_PATTERNS: List[re.Pattern] = [
+    # Viacslovné technické výrazy a značky/modely
+    re.compile(
+        r"\b(?:"
+        r"ESP\s+Off|Plug-in\s+Hybrid|Plug-in|FAP\s+DPF|DPF\s+FAP|Air\s+Bag|Start-Stop|"
+        r"Alfa\s+Romeo|Mercedes-Benz|Land\s+Rover|"
+        r"Corolla\s+Cross|Corolla\s+E\d+|RAV4\s+(?:II|III|IV|V|VI)|Auris\s+(?:I|II)|"
+        r"Yaris\s+Cross|Yaris\s+(?:I|II|III|IV)|Prius\s+Plus|C-HR\s+I|C-HR|"
+        r"C4\s+II|Scenic\s+III|Partner\s+II|Corsa\s+[A-F]|Astra\s+[A-K]|"
+        r"Nový\s+originálny\s+diel|Použitý\s+diel"
+        r")\b",
+        re.IGNORECASE,
+    ),
+    # Motorizácie typu „1.6 e - hdi“, „1.2 16V“, „1.5 T4“, „2.5 Hybrid“
+    re.compile(r"\b\d\.\d\s*(?:e\s*-\s*hdi|hdi|tdi|dci|tce|jtd|vti|thp|cdti|tsi|tfsi|t4|16v|8v|hybrid)\b", re.IGNORECASE),
+    # Značky áut a modely
+    re.compile(
+        r"\b(?:"
+        r"Toyota|Lexus|Peugeot|Citroen|Citroën|Renault|Opel|Fiat|Dacia|Nissan|Mazda|"
+        r"Skoda|Škoda|Seat|Audi|Volkswagen|Volvo|Ford|Honda|Hyundai|Kia|Suzuki|Subaru|"
+        r"Mitsubishi|Bosch|Siemens|Valeo|Denso|Purflux|Purflx|Climatronic|ISOFIX|"
+        r"Corolla|Auris|Yaris|Prius|Avensis|Camry|Hilux|Aygo|Verso|C-HR|CHR|RAV4|"
+        r"Megane|Clio|Kangoo|Laguna|Espace|Koleos|Talisman|Trafic|Master|Modus|"
+        r"Boxer|Ducato|Jumper|Berlingo|Partner|Duster|Logan|Doblo|Punto|Bravo|"
+        r"Multipla|Marea|Giulia|Corsa|Astra|Vectra|Zafira|Insignia|Passat|Touran|"
+        r"Polo|Golf|Qashqai|Primastar|Aircross|Kombi|Sedan|Hatchback|Lift|Cbox"
+        r")\b",
+        re.IGNORECASE,
+    ),
+    # OEM a katalógové kódy (čísla s pomlčkami alebo alfanumerické kódy s číslicami, dĺžka >= 3)
+    re.compile(r"\b(?=[A-Za-z0-9\-]*\d)[A-Za-z0-9]{2,}(?:-[A-Za-z0-9]+)+\b"),
+    re.compile(r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{3,}\b"),
+    re.compile(r"\b\d{4,}\b"),
+    # Skratky
+    re.compile(r"\b(?:ABS|ESP|EGR|DPF|FAP|LED|ECU|OEM|OE|VW|GM|PSA|HDI|JTD|TDI|DCI|TCE|VTI|THP|AC|DC|USB|TPMS|SRS|CAN|CVT|KB|HC|ŠPZ)\b"),
+]
+
+
+def _protect_tokens(text: str) -> Tuple[str, List[str]]:
+    """Nahradí OEM čísla, modely a značky neutrálnymi zástupcami ZQXnZ."""
+    tokens: List[str] = []
+
+    def _repl(match: re.Match) -> str:
+        val = match.group(0)
+        if re.fullmatch(r"ZQX\d+Z", val):
+            return val
+        idx = len(tokens)
+        tokens.append(val)
+        return f"ZQX{idx}Z"
+
+    out = text
+    for rx in _PROTECT_PATTERNS:
+        out = rx.sub(_repl, out)
+    return out, tokens
+
+
+def _restore_tokens(text: str, tokens: List[str]) -> str:
+    """Obnoví chránené tokeny ZQXnZ (aj ak MT zmení veľkosť písmen alebo pridá medzeru)."""
+    def _repl(match: re.Match) -> str:
+        idx = int(match.group(1))
+        if 0 <= idx < len(tokens):
+            return tokens[idx]
+        return match.group(0)
+
+    return re.sub(r"ZQX\s*(\d+)\s*Z", _repl, text, flags=re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# 2) Online strojový preklad PL -> SK (s kaskádou 3 endpointov + cache)
+# ---------------------------------------------------------------------------
+def _call_clients5_google(text: str, timeout: float = 8.0) -> Optional[str]:
+    qs = urllib.parse.urlencode({"client": "dict-chrome-ex", "sl": "pl", "tl": "sk", "q": text})
+    req = urllib.request.Request(
+        f"https://clients5.google.com/translate_a/t?{qs}",
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, list) and data:
+        if isinstance(data[0], str):
+            return data[0]
+        if isinstance(data[0], list) and data[0] and isinstance(data[0][0], str):
+            return data[0][0]
+    return None
+
+
+def _call_googleapis_gtx(text: str, timeout: float = 8.0) -> Optional[str]:
+    qs = urllib.parse.urlencode({"client": "gtx", "sl": "pl", "tl": "sk", "dt": "t", "q": text})
+    req = urllib.request.Request(
+        f"https://translate.googleapis.com/translate_a/single?{qs}",
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, list) and data and isinstance(data[0], list):
+        parts = [seg[0] for seg in data[0] if isinstance(seg, list) and seg and isinstance(seg[0], str)]
+        if parts:
+            return "".join(parts)
+    return None
+
+
+def _call_mymemory(text: str, timeout: float = 8.0) -> Optional[str]:
+    qs = urllib.parse.urlencode({"q": text, "langpair": "pl|sk"})
+    req = urllib.request.Request(
+        f"https://api.mymemory.translated.net/get?{qs}",
+        headers={"User-Agent": "SmartGarazBot/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, dict):
+        if data.get("quotaFinished"):
+            return None
+        rd = data.get("responseData") or {}
+        tr = rd.get("translatedText")
+        if isinstance(tr, str) and tr.strip() and "MYMEMORY WARNING" not in tr.upper():
+            return tr.strip()
+    return None
+
+
+def _machine_translate_pl_sk(text: str) -> Optional[str]:
+    """Preloží text cez kaskádu bezplatných MT endpointov s in-memory a diskovou cache."""
+    global _CACHE_DIRTY
+    if os.environ.get("PL_SK_DISABLE_MT") == "1":
+        return None
+    key = text.strip()
+    if not key:
+        return ""
+    _load_cache()
+    with _CACHE_LOCK:
+        if key in _MT_CACHE:
+            return _MT_CACHE[key]
+
+    for fn in (_call_clients5_google, _call_googleapis_gtx, _call_mymemory):
+        try:
+            res = fn(key)
+            if res and res.strip():
+                cleaned = html.unescape(res).strip()
+                with _CACHE_LOCK:
+                    _MT_CACHE[key] = cleaned
+                    _CACHE_DIRTY += 1
+                _save_cache(force=False)
+                return cleaned
+        except Exception as exc:
+            LOG.debug("MT provider %s zlyhal: %s", fn.__name__, exc)
+            continue
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 3) Viacslovné poľské frázy + post-MT auto-glosár
 # ---------------------------------------------------------------------------
 PL_TO_SK_REGEX_PHRASES: List[Tuple[str, str]] = [
-    # Zložité zložené frázy z reálnych produktov toyo-parts.pl & carfrance24.pl
+    (r"\b(?:zestaw|sada)\s+do\s+holowania\s+ucho\s+hak\b", "sada na ťahanie ťažné oko hák"),
+    (r"\bdo\s+holowania\b", "na ťahanie"),
+    (r"\bwa[łl]ek\s+(?:rozrz[ąa]du|rozvodov)\b", "vačkový hriadeľ"),
+    (r"\bpoduszka\s+(?:pasa[żz]era|spolujazdca)\s+air\s*bag\b", "airbag spolujazdca"),
+    (r"\bpoduszka\s+(?:kierowcy|vodi[čc]a)\s+air\s*bag\b", "airbag vodiča"),
+    (r"\bpoduszka\s+air\s*bag\b", "airbag"),
+    (r"\bspinka\s+drut\s+rury\b", "spona / poistný drôt trubky"),
+    (r"\bwysprz[ęe]glik\b", "spojkové vypínacie ložisko"),
     (r"\bprzycisk\s+prze[łl][ąa]cznik\s+kontroli\s+trakcji\b", "tlačidlo kontroly trakcie"),
     (r"\bprzycisk\s+prep[íi]na[čc]\s+kontroli\s+trakcji\b", "tlačidlo kontroly trakcie"),
     (r"\bprzycisk\s+kontroli\s+trakcji\b", "tlačidlo kontroly trakcie"),
@@ -46,24 +270,7 @@ PL_TO_SK_REGEX_PHRASES: List[Tuple[str, str]] = [
     (r"\bpoduszka\s+powietrzna\s+kierowcy\b", "airbag vodiča"),
     (r"\bpoduszka\s+powietrzna\s+pasa[żz]era\b", "airbag spolujazdca"),
     (r"\bpoduszka\s+powietrzna\b", "airbag"),
-    (r"\bkurtyna\s+powietrzna\b", "hlavový airbag (záclona)"),
-    (r"\bstela[żz]\s+siedziska\s+kanapy\s+tylnej\s+przetwornic\s+inwerter[óo]w\b", "konštrukcia zadnej lavice meničov"),
-    (r"\bstela[żz]\s+siedziska\s+kanapy\s+tylnej\b", "konštrukcia zadnej lavice"),
-    (r"\bgniazdo\s+[łl]adowania\s+baterii\s+gniazdko\s+wtyczka\s+kabel\b", "nabíjacia zásuvka batérie s káblom"),
-    (r"\bgniazdo\s+[łl]adowania\s+baterii\b", "nabíjacia zásuvka batérie"),
-    (r"\bbezpiecznik\s+baterii\s+trakcyjnej\s+hybrydowej\b", "poistka trakčnej hybridnej batérie"),
-    (r"\bpoistka\s+baterii\s+trakcyjnej\s+hybrydowej\b", "poistka trakčnej hybridnej batérie"),
-    (r"\bbaterii\s+trakcyjnej\s+hybrydowej\b", "trakčnej hybridnej batérie"),
-    (r"\b[śs]ruby\s+ramienia\s+wycieraczki\s+szyby\s+czo[łl]owej\s+przedniej\b", "skrutky ramienka stierača čelného skla"),
-    (r"\b[śs]ruby\s+ramienia\s+wycieraczki\b", "skrutky ramienka stierača"),
-    (r"\bmechanizm\s+wycieraczek\s+szyby\s+przedniej\s+czo[łl]owej\b", "mechanizmus stieračov čelného skla"),
-    (r"\bmechanizmus\s+stiera[čc]ov\s+szyby\s+przedniej\s+czo[łl]owej\b", "mechanizmus stieračov čelného skla"),
-    (r"\bmechanizm\s+wycieraczek\b", "mechanizmus stieračov"),
-    (r"\bsilniczek\s+wycieraczek\b", "motorček stieračov"),
-    (r"\brami[ęe]\s+wycieraczki\s+szyby\s+czo[łl]owej\s+wycieraczka\b", "ramienko stierača čelného skla"),
-    (r"\bramienko\s+stiera[čc]a\s+szyby\s+czo[łl]owej\s+wycieraczka\b", "ramienko stierača čelného skla"),
-    (r"\brami[ęe]\s+wycieraczki\s+szyby\s+czo[łl]owej\b", "ramienko stierača čelného skla"),
-    (r"\brami[ęe]\s+wycieraczki\b", "ramienko stierača"),
+    (r"\bkurtyna\s+powietrzna\b", "hlavový airbag"),
     (r"\bpodszybie\s+przednie\s+metalowe\s+metal\b", "predné kovové torpédo pod čelné sklo"),
     (r"\bpodszybie\s+predn[ée]\s+metalowe\s+metal\b", "predné kovové torpédo pod čelné sklo"),
     (r"\bpodszybie\s+przednie\s+szyby\s+czo[łl]owej\s+plastikowe\b", "predné plastové torpédo pod čelné sklo"),
@@ -76,701 +283,150 @@ PL_TO_SK_REGEX_PHRASES: List[Tuple[str, str]] = [
     (r"\bszyba\s+przednia\b", "čelné sklo"),
     (r"\bszyba\s+tylna\b", "zadné sklo"),
     (r"\bszyba\s+boczna\b", "bočné sklo"),
-    (r"\bszyby\s+drzwi\s+przednich\b", "skla predných dverí"),
-    (r"\bszyby\s+dvere\s+przednich\b", "skla predných dverí"),
-    (r"\bszyby\s+drzwi\s+tylnych\b", "skla zadných dverí"),
-    (r"\bszyna\s+prowadnica\s+szyby\s+drzwi\s+przednich\b", "vodiaca lišta skla predných dverí"),
-    (r"\bszyna\s+prowadnica\s+szyby\s+dvere\s+przednich\b", "vodiaca lišta skla predných dverí"),
-    (r"\bszyna\s+prowadnica\s+szyby\b", "vodiaca lišta skla"),
-    (r"\bzako[ńn]czenie\s+podszybia\s+listek\s+gumka\s+szyby\b", "zakončenie torpéda pod čelné sklo"),
-    (r"\bzako[ńn]czenie\s+podszybia\b", "zakončenie torpéda"),
-    (r"\bwype[łl]nienie\s+wyg[łl]uszenie\s+podszybia\b", "výplň a odhlučnenie torpéda"),
-    (r"\bwype[łl]nienie\s+odhlu[čc]nenie\s+podszybia\b", "výplň a odhlučnenie torpéda"),
-    (r"\bwype[łl]nienie\s+wyg[łl]uszenie\s+pod[łl]ogi\s+wn[ęe]trza\s+pojazdu\b", "výplň a odhlučnenie podlahy interiéru"),
-    (r"\bwype[łl]nienie\s+odhlu[čc]nenie\s+pod[łl]ogi\s+wn[ęe]trza\s+pojazdu\b", "výplň a odhlučnenie podlahy interiéru"),
-    (r"\bwyg[łl]uszenie\s+[śs]ciany\s+grodziowej\b", "odhlučnenie motorovej prepážky"),
-    (r"\bodhlu[čc]nenie\s+[śs]ciany\s+grodziowej\b", "odhlučnenie motorovej prepážky"),
-    (r"\bwyg[łl]uszenie\s+maski\b", "odhlučnenie kapoty"),
-    (r"\bpodszybie\s+przednie\s+metalowe\s+metal\b", "predné kovové torpédo pod čelné sklo"),
-    (r"\bpodszybie\s+predn[ée]\s+metalowe\s+metal\b", "predné kovové torpédo pod čelné sklo"),
-    (r"\bpodszybie\s+przednie\s+szyby\s+czo[łl]owej\s+plastikowe\b", "predné plastové torpédo pod čelné sklo"),
-    (r"\bpodszybie\s+predn[ée]\s+szyby\s+czo[łl]owej\s+plastikowe\b", "predné plastové torpédo pod čelné sklo"),
-    (r"\bpodszybie\s+przednie\b", "predné torpédo pod čelné sklo"),
-    (r"\bzawias\s+maski\s+pokrywy\s+silnika\b", "pánt kapoty motora"),
-    (r"\bzawias\s+maski\b", "pánt kapoty"),
-    (r"\bos[łl]ona\s+boczna\s+komory\s+silnika\b", "bočný kryt motorového priestoru"),
-    (r"\bkryt\s+boczna\s+komory\s+silnika\b", "bočný kryt motorového priestoru"),
-    (r"\bos[łl]ona\s+pod\s+zderzak\s+przedni\s+ch[łl]odnic\b", "spodný kryt predného nárazníka a chladičov"),
-    (r"\bkryt\s+pod\s+predn[ýy]\s+n[áa]razn[íi]k\s+ch[łl]odnic\b", "spodný kryt predného nárazníka a chladičov"),
-    (r"\bos[łl]ona\s+pod\s+zderzak\s+przedni\b", "spodný kryt predného nárazníka"),
-    (r"\bos[łl]ona\s+rygla\s+klapy\s+pokrywy\s+baga[żz]nika\b", "kryt západky veka kufra"),
-    (r"\bkryt\s+rygla\s+klapy\s+pokrywy\s+baga[żz]nika\b", "kryt západky veka kufra"),
-    (r"\bos[łl]ona\s+za[śs]lepka\s+dekor\s+deski\s+rozdzielczej\s+konsoli\b", "krytka dekoru palubnej dosky"),
-    (r"\bkryt\s+z[áa]slepka\s+dekor\s+deski\s+rozdzielczej\s+konsoli\b", "krytka dekoru palubnej dosky"),
-    (r"\bos[łl]ona\s+za[śs]lepka\s+szyny\s+fotela\s+kierowcy\b", "krytka koľajnice sedadla vodiča"),
-    (r"\bkryt\s+z[áa]slepka\s+szyny\s+sedadla\s+vodi[čc]a\b", "krytka koľajnice sedadla vodiča"),
-    (r"\bos[łl]ona\s+za[śs]lepka\b", "krytka"),
-    (r"\bkryt\s+z[áa]slepka\b", "krytka"),
-    (r"\bos[łl]ona\s+silnika\b", "kryt motora"),
-    (r"\b[śs]lizg\s+(?:uchwyt|dr[žz]iak)\s+zderzaka\s+przedniego\b", "držiak predného nárazníka"),
-    (r"\b[śs]lizg\s+zderzaka\s+przedniego\b", "držiak predného nárazníka"),
-    (r"\b[śs]lizg\s+(?:uchwyt|dr[žz]iak)\s+zderzaka\s+tylnego\s+pod\s+lamp[ęe]\b", "držiak zadného nárazníka pod svetlo"),
-    (r"\b[śs]lizg\s+(?:uchwyt|dr[žz]iak)\s+zderzaka\s+tylnego\b", "držiak zadného nárazníka"),
-    (r"\b[śs]lizg\s+zderzaka\s+tylnego\b", "držiak zadného nárazníka"),
-    (r"\bpodstawa\s+(?:uchwyt|dr[žz]iak)\s+(?:p[óo][łl]ka|plato)\s+akumulatora\b", "držiak akumulátora"),
-    (r"\bpodstawa\s+akumulatora\b", "držiak akumulátora"),
-    (r"\bpodstawa\s+anteny\b", "pätka antény"),
-    (r"\bpodstawa\s+(?:uchwyt|dr[žz]iak)\b", "držiak"),
-    (r"\bstyropian\s+ko[łl]a\s+zapasowego\s+(?:schowek|odkladacia\s+schr[áa]nka)\s+baga[żz]nika\b", "polystyrén rezervného kolesa kufra"),
-    (r"\bstyropian\s+ko[łl]a\s+zapasowego\b", "polystyrén rezervného kolesa"),
-    (r"\bkrzy[żz]ak\s+kolumny\s+kierowniczej\s+przek[łl]adni\b", "kĺb stĺpika riadenia"),
-    (r"\bk[ĺl]b\s+kolumny\s+kierowniczej\s+przek[łl]adni\b", "kĺb stĺpika riadenia"),
-    (r"\bkrzy[żz]ak\s+przegub\s+[łl][ąa]cznik\s+kolumny\s+kierowniczej\b", "kĺb / spojka stĺpika riadenia"),
-    (r"\bprzegub\s+kolumny\s+kierowniczej\b", "kĺb stĺpika riadenia"),
-    (r"\bkolumny\s+kierowniczej\b", "stĺpika riadenia"),
-    (r"\bkolumna\s+kierownicza\b", "stĺpik riadenia"),
-    (r"\bprzek[łl]adnia\s+kierownicza\s+maglownica\b", "hrebeňové riadenie (prevodka riadenia)"),
-    (r"\bprzek[łl]adnia\s+kierownicza\b", "hrebeňové riadenie"),
-    (r"\blusterko\s+wsteczne\s+wewn[ęe]trzne\s+fotochromatyczne\b", "vnútorné samostmievacie spätné zrkadlo"),
-    (r"\bsp[äa]tn[ée]\s+zrkadlo\s+wewn[ęe]trzne\s+fotochromatyczne\b", "vnútorné samostmievacie spätné zrkadlo"),
-    (r"\blusterko\s+wewn[ęe]trzne\s+fotochromatyczne\b", "vnútorné samostmievacie zrkadlo"),
-    (r"\blusterko\s+wsteczne\b", "spätné zrkadlo"),
-    (r"\blusterko\s+boczne\b", "spätné zrkadlo"),
-    (r"\blampk?a\s+o[śs]wietlenia\s+tablicy\s+rejestracyjnej\b", "lampička osvetlenia ŠPZ"),
-    (r"\blampk?a\s+o[śs]wietlenia\s+wn[ęe]trza\b", "lampička osvetlenia interiéru"),
-    (r"\blampi[čc]ka\s+o[śs]wietlenia\s+wn[ęe]trza\b", "lampička osvetlenia interiéru"),
-    (r"\bo[śs]wietlenia\s+tablicy\s+rejestracyjnej\b", "osvetlenia ŠPZ"),
-    (r"\bo[śs]wietlenia\s+wn[ęe]trza\b", "osvetlenia interiéru"),
-    (r"\btrzecie\s+[śs]wiat[łl]o\s+stop\b", "tretie brzdové svetlo"),
-    (r"\btrzecie\s+brzdov[ée]\s+svetlo\b", "tretie brzdové svetlo"),
-    (r"\b[śs]wiat[łl]o\s+stop\b", "brzdové svetlo"),
-    (r"\bw\s+klapi?e\s+pokrywi?e\s+baga[żz]nik[a]?\b", "vo veku kufra"),
-    (r"\bw\s+klapi?e\s+baga[żz]nik[a]?\b", "vo veku kufra"),
-    (r"\bklapy\s+pokrywy\s+baga[żz]nika\b", "veka kufra"),
-    (r"\bklapa\s+baga[żz]nika\b", "veko batožinového priestoru"),
-    (r"\btylnej\s+klapy\b", "zadného veka kufra"),
-    (r"\bzawieszenia\s+przedniego\b", "prednej nápravy"),
-    (r"\bzawieszenia\s+tylnego\b", "zadnej nápravy"),
-    (r"\bnakr[ęe]tki\s+do\s+k[óo][łl]\b", "matice kolies"),
-    (r"\bczujnik\s+ci[śs]nienia\s+przep[łl]ywomierz\s+powietrza\b", "snímač tlaku / váha vzduchu"),
-    (r"\bsenzor\s+ci[śs]nienia\s+przep[łl]ywomierz\s+powietrza\b", "snímač tlaku / váha vzduchu"),
-    (r"\brurka\s+(?:przew[óo]d|hadica\s*/\s*trubka)\s+klimatyzacji\b", "trubka klimatizácie"),
-    (r"\brurka\s+hadica\s*/\s*trubka\s+klimatiz[áa]cie\b", "trubka klimatizácie"),
-    (r"\bprzew[óo]d\s+klimatyzacji\b", "trubka klimatizácie"),
-    (r"\bprzew[óo]d\s+rura\s+podci[śs]nienia\b", "trubka podtlaku"),
-    (r"\bhadica\s+rura\s+podci[śs]nienia\b", "trubka podtlaku"),
-    (r"\brura\s+podci[śs]nienia\b", "trubka podtlaku"),
     (r"\bnagrzewnica\s+powietrza\s+climatronic\s+wentylator\b", "kúrenie / ventilátor Climatronic"),
     (r"\bnagrzewnica\s+powietrza\b", "kúrenie / radiátor kúrenia"),
     (r"\bnagrzewnica\s+klimatyzacji\b", "radiátor kúrenia"),
+    (r"\bprzek[łl]adnia\s+kierownicza\s+maglownica\b", "hrebeňové riadenie (prevodka riadenia)"),
+    (r"\bprzek[łl]adnia\s+kierownicza\b", "hrebeňové riadenie"),
+    (r"\blampk?a\s+o[śs]wietlenia\s+tablicy\s+rejestracyjnej\b", "lampička osvetlenia ŠPZ"),
+    (r"\blampk?a\s+o[śs]wietlenia\s+wn[ęe]trza\b", "lampička osvetlenia interiéru"),
+    (r"\blusterko\s+wsteczne\b", "spätné zrkadlo"),
     (r"\bkorek\s+wlewu\s+p[łl]ynu\s+ch[łl]odz(?:enia|niczego)\b", "viečko nádržky chladiacej kvapaliny"),
-    (r"\bkorek\s+zbiornika\s+p[łl]ynu\s+hamulcowego\b", "viečko nádržky brzdovej kvapaliny"),
-    (r"\bkorek\s+wlewu\s+oleju\b", "viečko nalievania oleja"),
-    (r"\bkorek\s+wlewu\s+paliwa\b", "viečko palivovej nádrže"),
-    (r"\bkorek\s+wlewu\b", "viečko plnenia"),
-    (r"\bzbiornik\s+p[łl]ynu\s+fap\s+dpf\b", "nádržka kvapaliny FAP DPF"),
-    (r"\bzbiorni(?:k|czek)\s+p[łl]ynu\s+spryskiwaczy\b", "nádržka ostrekovačov"),
-    (r"\bzbiorni(?:k|czek)\s+p[łl]ynu\b", "nádržka kvapaliny"),
-    (r"\bzbiorni(?:k|czek)\s+wyr[óo]wnawczy\b", "expanzná nádoba"),
+    (r"\bzbiornik\s+p[łl]ynu\b", "nádržka kvapaliny"),
     (r"\bopornica\s+wentylatora\b", "odpor ventilátora"),
-    (r"\bopornik\s+dmuchawy\b", "odpor ventilátora kúrenia"),
     (r"\bwentylator\s+nadmuchu\b", "ventilátor kúrenia"),
-    (r"\bventil[áa]tor\s+nadmuchu\b", "ventilátor kúrenia"),
-    (r"\bwentylator\s+nawiewu\b", "ventilátor kúrenia"),
-    (r"\bwentylator\s+ch[łl]odnicy\b", "ventilátor chladiča"),
     (r"\bwtryski\s+paliwa\b", "vstrekovače paliva"),
-    (r"\bwtryskiwacze\s+paliwa\b", "vstrekovače paliva"),
-    (r"\bwtryskiwacz\s+paliwa\b", "vstrekovač paliva"),
-    (r"\bwtrysk\s+paliwa\b", "vstrekovač paliva"),
     (r"\bprzepustnica\s+powietrza\b", "škrtiaca klapka vzduchu"),
     (r"\bprzep[łl]ywomierz\s+powietrza\b", "váha vzduchu"),
     (r"\blistwa\s+wtryskowa\b", "vstrekovacia lišta"),
     (r"\bzestaw\s+startowy\b", "štartovacia sada"),
     (r"\b[łl]a[ńn]cuch\s+rozrz[ąa]du\b", "rozvodová reťaz"),
     (r"\bpasek\s+rozrz[ąa]du\b", "rozvodový remeň"),
-    (r"\bzestaw\s+rozrz[ąa]du\b", "rozvodová sada"),
-    (r"\blistwa\s+b[łl]otnika\b", "lišta blatníka"),
-    (r"\blistwa\s+drzwi\b", "lišta dverí"),
-    (r"\blistwa\s+zderzaka\b", "lišta nárazníka"),
     (r"\bklocki\s+hamulcowe\b", "brzdové doštičky"),
     (r"\btarcze\s+hamulcowe\b", "brzdové kotúče"),
-    (r"\btarcza\s+hamulcowa\b", "brzdový kotúč"),
     (r"\bzacisk\s+hamulcowy\b", "brzdový strmeň"),
-    (r"\bprzew[óo]d\s+hamulcowy\b", "brzdová hadica"),
-    (r"\bpompa\s+hamulcowa\b", "hlavný brzdový valec"),
-    (r"\bsilnik\s+klapki\s+klimatyzacji\b", "motorček klapky klimatizácie"),
-    (r"\bramka\s+ozdoba\s+nawiewu\b", "rámik výduchu kúrenia"),
-    (r"\bw[óo]zek\s+[śs]rodkowy\s+drzwi\b", "stredový pojazdný vozík dverí"),
-    (r"\bklamka\s+wewn[ęe]trzna\b", "vnútorná kľučka"),
-    (r"\bklamka\s+zewn[ęe]trzna\b", "vonkajšia kľučka"),
-    (r"\bzamek\s+drzwi\b", "zámok dverí"),
-    (r"\bzamek\s+klapy\b", "zámok kufra"),
-    (r"\bpodno[śs]nik\s+szyby\b", "sťahovačka okna"),
-    (r"\bzaw[óo]r\s+podci[śs]nienia\b", "podtlakový ventil"),
-    (r"\bzaw[óo]r\s+ci[śs]nienia\b", "tlakový ventil"),
-    (r"\bzaw[óo]r\s+egr\b", "EGR ventil"),
-    (r"\bczujnik\s+ci[śs]nienia\b", "snímač tlaku"),
-    (r"\bczujnik\s+temperatury\b", "snímač teploty"),
-    (r"\bczujnik\s+poziomu\b", "snímač hladiny"),
-    (r"\bczujnik\s+po[łl]o[żz]enia\s+wa[łl]u\b", "snímač polohy kľukového hriadeľa"),
-    (r"\bczujnik\s+abs\b", "ABS senzor"),
-    (r"\bczujnik\s+esp\b", "snímač ESP"),
-    (r"\bczujnik\s+parkowania\b", "parkovací senzor"),
     (r"\bsonda\s+lambda\b", "lambda sonda"),
-    (r"\bmodu[łl]\s+wspomagania\b", "modul posilňovača riadenia"),
-    (r"\bpompa\s+wspomagania\b", "čerpadlo posilňovača riadenia"),
-    (r"\bdr[ąa][żz]ek\s+kierowniczy\b", "riadiaca tyč"),
-    (r"\bko[ńn]c[óo]wka\s+dr[ąa][żz]ka\b", "guľový čap riadenia"),
-    (r"\bch[łl]odnica\s+wody\b", "chladič motora"),
-    (r"\bch[łl]odnica\s+klimatyzacji\b", "kondenzátor klimatizácie"),
-    (r"\bch[łl]odnica\s+oleju\b", "chladič oleja"),
-    (r"\bch[łl]odnica\s+spalin\b", "chladič spalín"),
-    (r"\bspr[ęe][żz]arka\s+klimatyzacji\b", "kompresor klimatizácie"),
-    (r"\bkompresor\s+klimatyzacji\b", "kompresor klimatizácie"),
-    (r"\bpompa\s+paliwa\b", "palivové čerpadlo"),
-    (r"\bpompa\s+wody\b", "vodná pumpa"),
-    (r"\bpompa\s+oleju\b", "olejové čerpadlo"),
-    (r"\bpompa\s+abs\b", "ABS jednotka / čerpadlo"),
-    (r"\bcewka\s+zap[łl]onowa\b", "zapaľovacia cievka"),
-    (r"\b[śs]wieca\s+zap[łl]onowa\b", "zapaľovacia sviečka"),
-    (r"\b[śs]wieca\s+[żz]arowa\b", "žhaviaca sviečka"),
-    (r"\bpoduszka\s+silnika\b", "uloženie motora"),
-    (r"\bpoduszka\s+skrzyni\b", "uloženie prevodovky"),
-    (r"\bko[łl]o\s+zamachowe\b", "zotrvačník"),
-    (r"\bko[łl]o\s+dwumasowe\b", "dvojhmotový zotrvačník"),
-    (r"\bko[łl]o\s+pasowe\b", "remenica"),
     (r"\bskrzynia\s+bieg[óo]w\b", "prevodovka"),
-    (r"\bskrzyni\s+bieg[óo]w\b", "prevodovky"),
     (r"\bskrzynka\s+bezpiecznik[óo]w\b", "poistková skrinka"),
     (r"\bfiltr\s+powietrza\b", "vzduchový filter"),
     (r"\bfiltr\s+oleju\b", "olejový filter"),
     (r"\bfiltr\s+paliwa\b", "palivový filter"),
     (r"\bfiltr\s+kabinowy\b", "kabínový filter"),
-    (r"\bfiltr\s+cz[ąa]stek\s+sta[łl]ych\b", "DPF / FAP filter"),
     (r"\bdywaniki\s+gumowe\b", "gumové rohože"),
-    (r"\bdywaniki\s+welurowe\b", "velúrové koberčeky"),
-    (r"\buszczelka\s+pokrywy\s+zawor[óo]w\b", "tesnenie veka ventilov"),
-    (r"\buszczelka\s+pokrywy\s+g[łl]owicy\b", "tesnenie veka hlavy valcov"),
-    (r"\buszczelka\s+g[łl]owicy\b", "tesnenie pod hlavu"),
-    (r"\bobudowa\s+termostatu\b", "teleso termostatu"),
-    (r"\baktywator\s+zawor[óo]w\b", "aktuátor ventilov"),
-    (r"\bstacyjka\s+wk[łl]adka\s+stacyjki\b", "spínacia skrinka"),
-    (r"\bwk[łl]adka\s+stacyjki\b", "vložka spínacej skrinky"),
-    (r"\bdrzwi\s+prawych\b", "pravých dverí"),
-    (r"\bdrzwi\s+lewych\b", "ľavých dverí"),
-    (r"\bdrzwi\s+przednich\b", "predných dverí"),
-    (r"\bdrzwi\s+tylnych\b", "zadných dverí"),
-    (r"\bdrzwi\s+bocznych\b", "bočných dverí"),
-    (r"\breflektor\s+przedni\b", "predný svetlomet"),
-    (r"\blampa\s+przednia\b", "predný svetlomet"),
+    (r"\bklapa\s+baga[żz]nika\b", "veko batožinového priestoru"),
+    (r"\bdeska\s+rozdzielcza\b", "palubná doska"),
+    (r"\bpas\s+bezpiecze[ńn]stwa\b", "bezpečnostný pás"),
+    (r"\brami[ęe]\s+wycieraczki\b", "ramienko stierača"),
+    (r"\bmechanizm\s+wycieraczek\b", "mechanizmus stieračov"),
     (r"\blampa\s+tylna\b", "zadné svetlo"),
-    (r"\blampa\s+ty[łl]\b", "zadné svetlo"),
-    (r"\blampa\s+zadn[ýy]\b", "zadné svetlo"),
-    (r"\bhalogeny\s+przeciwmgielne\b", "hmlové svetlá"),
-    (r"\blampa\s+przeciwmgielna\b", "hmlové svetlo"),
-    (r"\b[śs]wiat[łl]o\s+przeciwmgielne\b", "hmlové svetlo"),
-    (r"\batrapa\s+ch[łl]odnicy\b", "mriežka chladiča"),
+    (r"\blampa\s+przednia\b", "predný svetlomet"),
     (r"\bzderzak\s+przedni\b", "predný nárazník"),
     (r"\bzderzak\s+tylny\b", "zadný nárazník"),
     (r"\bb[łl]otnik\s+przedni\b", "predný blatník"),
     (r"\bb[łl]otnik\s+tylny\b", "zadný blatník"),
-    (r"\bmaska\s+silnika\b", "predná kapota"),
-    (r"\bdeska\s+rozdzielcza\b", "palubná doska"),
-    (r"\bdeski\s+rozdzielczej\b", "palubnej dosky"),
-    (r"\bkonsola\s+[śs]rodkowa\b", "stredová konzola"),
-    (r"\bboczek\s+drzwi\b", "tapacír dverí"),
-    (r"\bboczek\s+baga[żz]nika\b", "obloženie kufra"),
-    (r"\bpas\s+bezpiecze[ńn]stwa\b", "bezpečnostný pás"),
-    (r"\bsi[łl]ownik\s+klapy\b", "plynová vzpera kufra"),
-    (r"\bsi[łl]ownik\s+osi\s+skr[ęe]tnej\b", "aktuátor riadenej nápravy"),
-    (r"\bnadkole\s+przednie\b", "predný podblatník"),
-    (r"\bnadkole\s+tylne\b", "zadný podblatník"),
-    (r"\bblok\s+silnika\b", "blok motora"),
-    (r"\bg[łl]owica\s+silnika\b", "hlava valcov"),
-    (r"\bmiska\s+olejowa\b", "olejová vaňa"),
-    (r"\bbagnet\s+oleju\b", "mierka oleja"),
-    (r"\bdysza\s+smaruj[ąa]ca\s+t[łl]ok\b", "tryska chladenia piesta"),
-    (r"\buszczelniacz\s+skrzyni\s+bieg[óo]w\b", "gufero prevodovky"),
-    (r"\bradio\s+samochodowe\b", "autorádio"),
-    (r"\bsterownik\s+silnika\b", "riadiaca jednotka motora"),
-    (r"\bsterownik\s+air\s*bag\b", "riadiaca jednotka airbagu"),
-    (r"\bsterownik\s+sensor\s+air\s*bag\b", "riadiaca jednotka airbagu"),
-    (r"\briadiaca\s+jednotka\s+sensor\s+air\s*bag\b", "riadiaca jednotka airbagu"),
-    (r"\bmodul\s+riadiaca\s+jednotka\b", "riadiaca jednotka"),
-    (r"\bmodu[łl]\s+sterownik\b", "riadiaca jednotka"),
-    (r"\bkomputer\s+silnika\b", "riadiaca jednotka motora"),
-    (r"\bw\s+kostk[ęe]\b", "s konektorom"),
-    (r"\bz\s+kostk[ąa]\b", "s konektorom"),
 ]
 
 _COMPILED_PHRASES: List[Tuple[re.Pattern, str]] = [
     (re.compile(pat, re.IGNORECASE), rep) for pat, rep in PL_TO_SK_REGEX_PHRASES
 ]
 
-# ---------------------------------------------------------------------------
-# 2) Jednoslovný slovník PL -> SK (diakritika aj ASCII + bežné skloňovania)
-# ---------------------------------------------------------------------------
+# Post-MT auto-glosár (opraví najčastejšie nepresnosti strojového prekladu pre autodiely)
+_POST_MT_FIXES: List[Tuple[re.Pattern, str]] = [
+    (re.compile(r"\bva[čc]kov[ýy]\s+hriade[ľl]\s+rozvodov\b", re.I), "vačkový hriadeľ"),
+    (re.compile(r"\bhriade[ľl]\s+rozvodov\b", re.I), "vačkový hriadeľ"),
+    (re.compile(r"\bairbag\s+spolujazdca\s+airbag\b", re.I), "airbag spolujazdca"),
+    (re.compile(r"\bairbag\s+vodi[čc]a\s+airbag\b", re.I), "airbag vodiča"),
+    (re.compile(r"\bvank[úu][šs]\s+spolujazdca\s+airbag\b", re.I), "airbag spolujazdca"),
+    (re.compile(r"\bvank[úu][šs]\s+vodi[čc]a\s+airbag\b", re.I), "airbag vodiča"),
+    (re.compile(r"\bvank[úu][šs]\s+airbag\b", re.I), "airbag"),
+    (re.compile(r"\buvo[ľl][ňn]ovacie\s+lo[žz]isko\b", re.I), "spojkové vypínacie ložisko"),
+    (re.compile(r"\bklip\s+dr[ôo]tu\s+potrubia\b", re.I), "spona / poistný drôt trubky"),
+    (re.compile(r"\bklip\s+dr[ôo]t\s+trubky\b", re.I), "spona / poistný drôt trubky"),
+    # Google MT preloží „nagrzewnica powietrza“ na „ohrievač vzduchu“ → chceme slovenské „kúrenie“
+    (re.compile(r"\bohrieva[čc]\s+vzduchu\b", re.I), "kúrenie / ohrievač vzduchu"),
+    # Google MT pri zmiešanom texte niekedy preloží SK „blatník“ nesprávne ako „prázdna“
+    (re.compile(r"\bpr[áa]zdna\s+li[šs]ta\b", re.I), "lišta blatníka"),
+    # „uzáver plniaceho hrdla chladiacej kvapaliny“ -> prirodzenejšie „viečko nádržky chladiacej kvapaliny“
+    (re.compile(r"\buz[áa]ver\s+plniaceho\s+hrdla\s+chladiacej\s+kvapaliny\b", re.I), "viečko nádržky chladiacej kvapaliny"),
+    (re.compile(r"\bsp[íi]na[čc]\s+smerov[ýy]ch\s+svetiel\b", re.I), "prepínač smeroviek"),
+    (re.compile(r"\bprekl[áa]da[čc]\s+riadenia\b", re.I), "hrebeňové riadenie"),
+    (re.compile(r"\bpl[áa]tn[ýy]\s+kolesa\b", re.I), "podblatník"),
+    (re.compile(r"\bkomora\s+motora\b", re.I), "motorového priestoru"),
+]
+
 PL_TO_SK_WORDS: Dict[str, str] = {
-    # Smery, strany, poloha
-    "lewy": "ľavý",
-    "lewa": "ľavá",
-    "lewe": "ľavé",
-    "lewych": "ľavých",
-    "lewego": "ľavého",
-    "lewej": "ľavej",
-    "prawy": "pravý",
-    "prawa": "pravá",
-    "prawe": "pravé",
-    "prawych": "pravých",
-    "prawego": "pravého",
-    "prawej": "pravej",
-    "przód": "predný",
-    "przod": "predný",
-    "przedni": "predný",
-    "przednia": "predná",
-    "przednie": "predné",
-    "przednich": "predných",
-    "przedniego": "predného",
-    "przedniej": "prednej",
-    "tył": "zadný",
-    "tyl": "zadný",
-    "tylny": "zadný",
-    "tylna": "zadná",
-    "tylne": "zadné",
-    "tylnych": "zadných",
-    "tylnego": "zadného",
-    "tylnej": "zadnej",
-    "góra": "horný",
-    "gora": "horný",
-    "górny": "horný",
-    "gorny": "horný",
-    "górna": "horná",
-    "gorna": "horná",
-    "górne": "horné",
-    "gorne": "horné",
-    "dół": "spodný",
-    "dol": "spodný",
-    "dolny": "spodný",
-    "dolna": "spodná",
-    "dolne": "spodné",
-    "środkowy": "stredný",
-    "srodkowy": "stredný",
-    "środkowa": "stredová",
-    "srodkowa": "stredová",
-    "środkowe": "stredové",
-    "srodkowe": "stredové",
-    "boczny": "bočný",
-    "boczna": "bočná",
-    "boczne": "bočné",
-    "bocznych": "bočných",
-    "wewnętrzny": "vnútorný",
-    "wewnetrzny": "vnútorný",
-    "wewnętrzna": "vnútorná",
-    "wewnetrzna": "vnútorná",
-    "wewnętrzne": "vnútorné",
-    "wewnetrzne": "vnútorné",
-    "zewnętrzny": "vonkajší",
-    "zewnetrzny": "vonkajší",
-    "zewnętrzna": "vonkajšia",
-    "zewnetrzna": "vonkajšia",
-    "zewnętrzne": "vonkajšie",
-    "zewnetrzne": "vonkajšie",
-    "kierowcy": "vodiča",
-    "pasażera": "spolujazdca",
-    "pasazera": "spolujazdca",
-    "trzecie": "tretie",
-    "czołowej": "čelného",
-    "czolowej": "čelného",
-    "czołowa": "čelná",
-    "czolowa": "čelná",
-    # Stav / vlastnosti / materiály
-    "hybryda": "Hybrid",
-    "hybrydowej": "hybridnej",
-    "hybrydowy": "hybridný",
-    "trakcyjnej": "trakčnej",
-    "komplet": "komplet",
-    "kompletny": "kompletný",
-    "kompletna": "kompletná",
-    "kompletne": "kompletné",
-    "oryginał": "originál",
-    "oryginal": "originál",
-    "oryginalny": "originálny",
-    "oryginalna": "originálna",
-    "oryginalne": "originálne",
-    "nowy": "nový",
-    "nowa": "nová",
-    "nowe": "nové",
-    "używany": "použitý",
-    "uzywany": "použitý",
-    "używana": "použitá",
-    "uzywana": "použitá",
-    "używane": "použité",
-    "uzywane": "použité",
-    "regenerowany": "repasovaný",
-    "metalowe": "kovové",
-    "metalowy": "kovový",
-    "metalowa": "kovová",
-    "metal": "kov",
-    "plastikowe": "plastové",
-    "plastikowy": "plastový",
-    "plastikowa": "plastová",
-    "gumowe": "gumové",
-    "gumowy": "gumový",
-    "gumowa": "gumová",
-    "gumka": "guma",
-    "fotochromatyczne": "samostmievacie",
-    "europa": "Európa",
-    "sztuk": "ks",
-    "sztuki": "ks",
-    "sztuka": "ks",
-    "piny": "piny",
-    "pinów": "pinov",
-    "pinow": "pinov",
-    # Karoséria, dvere, sklá, svetlá
-    "drzwi": "dvere",
-    "błotnik": "blatník",
-    "blotnik": "blatník",
-    "błotnika": "blatníka",
-    "blotnika": "blatníka",
-    "zderzak": "nárazník",
-    "zderzaka": "nárazníka",
-    "maska": "kapota",
-    "maski": "kapoty",
-    "klapa": "veko kufra",
-    "klapy": "veka kufra",
-    "klapki": "klapky",
-    "pokrywa": "kryt",
-    "pokrywy": "veka",
-    "bagażnik": "kufor",
-    "bagaznik": "kufor",
-    "bagażnika": "kufra",
-    "bagaznika": "kufra",
-    "dach": "strecha",
-    "szyba": "sklo",
-    "szyby": "skla",
-    "podszybie": "torpédo pod čelné sklo",
-    "podszybia": "torpéda pod čelné sklo",
-    "lusterko": "zrkadlo",
-    "lusterka": "zrkadla",
-    "lampa": "svetlo",
-    "lampę": "svetlo",
-    "lampe": "svetlo",
-    "lampka": "lampička",
-    "reflektor": "svetlomet",
-    "kierunkowskaz": "smerovka",
-    "kierunkowskazu": "smerovky",
-    "kierunkowskazów": "smeroviek",
-    "oświetlenia": "osvetlenia",
-    "oswietlenia": "osvetlenia",
-    "oświetlenie": "osvetlenie",
-    "oswietlenie": "osvetlenie",
-    "świateł": "svetiel",
-    "swiatel": "svetiel",
-    "światło": "svetlo",
-    "swiatlo": "svetlo",
-    "tablicy": "tabuľky",
-    "rejestracyjnej": "ŠPZ",
-    "zamek": "zámok",
-    "zamka": "zámku",
-    "zaczep": "úchyt",
-    "rygla": "západky",
-    "rygiel": "západka",
-    "klamka": "kľučka",
-    "klamki": "kľučky",
-    "zawias": "pánt",
-    "zawiasy": "pánty",
-    "podnośnik": "sťahovačka",
-    "podnosnik": "sťahovačka",
-    "siłownik": "vzpera",
-    "silownik": "vzpera",
-    "nadkole": "podblatník",
-    "nadkola": "podblatníka",
-    "listwa": "lišta",
-    "listwy": "lišty",
-    "listek": "lišta",
-    "atrapa": "mriežka",
-    "kratka": "mriežka",
-    "zaślepka": "záslepka",
-    "zaslepka": "záslepka",
-    "osłona": "kryt",
-    "oslona": "kryt",
-    "osłony": "krytu",
-    "uchwyt": "držiak",
-    "wspornik": "konzola",
-    "mocowanie": "držiak",
-    "ślizg": "klzný držiak",
-    "slizg": "klzný držiak",
-    "podstawa": "držiak",
-    "belka": "výstuha",
-    "absorber": "absorbér nárazu",
-    "emblemat": "znak",
-    "znaczek": "znak",
-    "ramka": "rámik",
-    "ozdoba": "dekor",
-    "dekor": "dekor",
-    "słupka": "stĺpika",
-    "slupka": "stĺpika",
-    "słupek": "stĺpik",
-    "slupek": "stĺpik",
-    "okładzina": "obloženie",
-    "okladzina": "obloženie",
-    "wnęka": "priestor",
-    "wneka": "priestor",
-    "zakończenie": "zakončenie",
-    "zakonczenie": "zakončenie",
-    "wypełnienie": "výplň",
-    "wypelnienie": "výplň",
-    "wygłuszenie": "odhlučnenie",
-    "wygluszenie": "odhlučnenie",
-    "ściany": "steny",
-    "sciany": "steny",
-    "grodziowej": "motorovej prepážky",
-    "podłogi": "podlahy",
-    "podlogi": "podlahy",
-    "wnętrza": "interiéru",
-    "wnetrza": "interiéru",
-    "pojazdu": "vozidla",
-    "styropian": "polystyrén",
-    # Stierače
-    "wycieraczka": "stierač",
-    "wycieraczki": "stierača",
-    "wycieraczek": "stieračov",
-    "ramię": "ramienko",
-    "ramie": "ramienko",
-    "ramienia": "ramienka",
-    "mechanizm": "mechanizmus",
-    "szyna": "koľajnica",
-    "szyny": "koľajnice",
-    "prowadnica": "vodiaca lišta",
-    # Elektro, tlačidlá, senzory, riadiace jednotky
-    "przycisk": "tlačidlo",
-    "przełącznik": "prepínač",
-    "przelacznik": "prepínač",
-    "przełączniki": "prepínače",
-    "przelaczniki": "prepínače",
-    "manetka": "páčka",
-    "stacyjka": "spínacia skrinka",
-    "stacyjki": "spínacej skrinky",
-    "wkładka": "vložka",
-    "wkladka": "vložka",
-    "wiązka": "kabeláž",
-    "wiazka": "kabeláž",
-    "kabel": "kábel",
-    "wtyczka": "konektor",
-    "kostką": "konektorom",
-    "kostka": "konektor",
-    "gniazdo": "zásuvka",
-    "gniazdko": "zásuvka",
-    "ładowania": "nabíjania",
-    "ladowania": "nabíjania",
-    "baterii": "batérie",
-    "akumulator": "autobatéria",
-    "akumulatora": "akumulátora",
-    "czujnik": "snímač",
-    "sonda": "sonda",
-    "sterownik": "riadiaca jednotka",
-    "komputer": "riadiaca jednotka",
-    "moduł": "modul",
-    "modul": "modul",
-    "przekaźnik": "relé",
-    "przekaznik": "relé",
-    "bezpiecznik": "poistka",
-    "skrzynka": "skrinka",
-    "opornica": "odpor",
-    "opornik": "odpor",
-    "przetwornic": "meničov",
-    "przetwornica": "menič",
-    "inwerterów": "invertorov",
-    "inwerterow": "invertorov",
-    "wyświetlacz": "displej",
-    "wyswietlacz": "displej",
-    "ekran": "obrazovka",
-    "licznik": "prístrojový panel",
-    "obrotomierz": "otáčkomer",
-    "zegary": "prístrojový panel",
-    "antena": "anténa",
-    "anteny": "antény",
-    "głośnik": "reproduktor",
-    "glosnik": "reproduktor",
-    "radio": "autorádio",
-    "radia": "autorádia",
-    "kamera": "kamera",
-    "rozrusznik": "štartér",
-    "alternator": "alternátor",
-    "cewka": "cievka",
-    "zapłonowa": "zapaľovacia",
-    "zaplonowa": "zapaľovacia",
-    "świeca": "sviečka",
-    "swieca": "sviečka",
-    "taśma": "krúžok",
-    "tasma": "krúžok",
-    "zwijak": "krúžok",
-    "zwijacz": "krúžok",
-    # Podvozok, riadenie, brzdy, kolesá
-    "amortyzator": "tlmič",
-    "sprężyna": "pružina",
-    "sprezyna": "pružina",
-    "wahacz": "rameno nápravy",
-    "zwrotnica": "tehlica",
-    "piasta": "náboj",
-    "łożysko": "ložisko",
-    "lozysko": "ložisko",
-    "półoś": "poloos",
-    "polos": "poloos",
-    "przegub": "kĺb",
-    "krzyżak": "kĺb",
-    "krzyzak": "kĺb",
-    "łącznik": "spojka",
-    "lacznik": "spojka",
-    "kolumna": "stĺpik",
-    "kolumny": "stĺpika",
-    "kierownica": "volant",
-    "kierownicy": "volantu",
-    "kierownicza": "riadenia",
-    "kierowniczej": "riadenia",
-    "przekładnia": "prevodka riadenia",
-    "przekladnia": "prevodka riadenia",
-    "przekładni": "prevodky",
-    "przekladni": "prevodky",
-    "maglownica": "hrebeňové riadenie",
-    "wspomaganie": "posilňovač riadenia",
-    "wspomagania": "posilňovača riadenia",
-    "zacisk": "brzdový strmeň",
-    "tarcza": "brzdový kotúč",
-    "tarcze": "brzdové kotúče",
-    "klocek": "brzdová doštička",
-    "klocki": "brzdové doštičky",
-    "hamulcowe": "brzdové",
-    "hamulcowego": "brzdovej",
-    "zawieszenia": "zavesenia",
-    "felga": "disk kolesa",
-    "koło": "koleso",
-    "kolo": "koleso",
-    "koła": "kolesa",
-    "kola": "kolesa",
-    "kół": "kolies",
-    "kol": "kolies",
-    "zapasowego": "rezervného",
-    "nakrętki": "matice",
-    "nakretki": "matice",
-    "śruby": "skrutky",
-    "sruby": "skrutky",
-    "śruba": "skrutka",
-    "sruba": "skrutka",
-    "osi": "nápravy",
-    "skrętnej": "riadenej",
-    # Motor, chladenie, kúrenie, výfuk, palivo, prevodovka
-    "silnik": "motor",
-    "silnika": "motora",
-    "silniczek": "motorček",
-    "komory": "motorového priestoru",
-    "skrzynia": "prevodovka",
-    "skrzyni": "prevodovky",
-    "biegów": "rýchlostí",
-    "biegow": "rýchlostí",
-    "sprzęgło": "spojka",
-    "sprzeglo": "spojka",
-    "chłodnica": "chladič",
-    "chlodnica": "chladič",
-    "chłodnic": "chladičov",
-    "chlodnic": "chladičov",
-    "chłodzenia": "chladenia",
-    "chlodzenia": "chladenia",
-    "wentylator": "ventilátor",
-    "wentylatora": "ventilátora",
-    "dmuchawy": "ventilátora",
-    "dmuchawa": "ventilátor",
-    "nadmuchu": "kúrenia",
-    "nawiewu": "výduchu kúrenia",
-    "nagrzewnica": "kúrenie",
-    "parownik": "výparník",
-    "sprężarka": "kompresor",
-    "sprezarka": "kompresor",
-    "klimatyzacji": "klimatizácie",
-    "pompa": "čerpadlo",
-    "zbiornik": "nádrž",
-    "zbiornika": "nádrže",
-    "zbiorniczek": "nádržka",
-    "korek": "viečko",
-    "wlewu": "plnenia",
-    "płynu": "kvapaliny",
-    "plynu": "kvapaliny",
-    "wody": "vody",
-    "oleju": "oleja",
-    "paliwa": "paliva",
-    "powietrza": "vzduchu",
-    "spalin": "spalín",
-    "ciśnienia": "tlaku",
-    "cisnienia": "tlaku",
-    "podciśnienia": "podtlaku",
-    "podcisnienia": "podtlaku",
-    "poziomu": "hladiny",
-    "przewód": "hadica",
-    "przewod": "hadica",
-    "rura": "trubka",
-    "rurka": "trubka",
-    "wąż": "hadica",
-    "waz": "hadica",
-    "zawór": "ventil",
-    "zawor": "ventil",
-    "zaworów": "ventilov",
-    "zaworow": "ventilov",
-    "przepustnica": "škrtiaca klapka",
-    "przepływomierz": "váha vzduchu",
-    "przeplywomierz": "váha vzduchu",
-    "wtryskiwacz": "vstrekovač",
-    "wtryskiwacza": "vstrekovača",
-    "wtryski": "vstrekovače",
-    "wtrysk": "vstrekovač",
-    "wtryskowa": "vstrekovacia",
-    "turbosprężarka": "turbodúchadlo",
-    "turbosprezarka": "turbodúchadlo",
-    "kolektor": "kolektor",
-    "tłumik": "tlmič výfuku",
-    "tlumik": "tlmič výfuku",
-    "katalizator": "katalyzátor",
-    "uszczelka": "tesnenie",
-    "uszczelniacz": "gufero",
-    "obudowa": "teleso",
-    "termostatu": "termostatu",
-    "głowicy": "hlavy valcov",
-    "glowicy": "hlavy valcov",
-    "rozrządu": "rozvodov",
-    "rozrzadu": "rozvodov",
-    "łańcuch": "reťaz",
-    "lancuch": "reťaz",
-    "napinacz": "napínač",
-    "korbowody": "ojnice",
-    "tłok": "piest",
-    "tlok": "piest",
-    "dysza": "tryska",
-    "smarująca": "mazacia",
-    "bagnet": "mierka oleja",
-    "filtr": "filter",
-    "zestaw": "sada",
-    "startowy": "štartovacia",
-    # Interiér
-    "fotel": "sedadlo",
-    "fotela": "sedadla",
-    "fotelowa": "sedadlová",
-    "kanapa": "zadná lavica",
-    "kanapy": "zadnej lavice",
-    "siedziska": "sedáku",
-    "stelaż": "konštrukcia",
-    "stelaz": "konštrukcia",
-    "podłokietnik": "lakťová opierka",
-    "podlokietnik": "lakťová opierka",
-    "schowek": "odkladacia schránka",
-    "dywanik": "koberček",
-    "dywaniki": "rohože",
-    "roleta": "roleta",
-    "półka": "plato",
-    "polka": "plato",
-    "konsoli": "konzoly",
-    "wózek": "pojazdný vozík",
-    "wozek": "pojazdný vozík",
-    "kontroli": "kontroly",
-    "trakcji": "trakcie",
+    "wałek": "vačkový hriadeľ", "walek": "vačkový hriadeľ",
+    "wysprzęglik": "spojkové vypínacie ložisko", "wysprzeglik": "spojkové vypínacie ložisko",
+    "spinka": "spona", "drut": "poistný drôt", "rury": "trubky",
+    "holowania": "ťahania", "ucho": "ťažné oko", "hak": "hák",
+    "poduszka": "airbag",
+    "lewy": "ľavý", "lewa": "ľavá", "lewe": "ľavé", "lewych": "ľavých", "lewego": "ľavého", "lewej": "ľavej",
+    "prawy": "pravý", "prawa": "pravá", "prawe": "pravé", "prawych": "pravých", "prawego": "pravého", "prawej": "pravej",
+    "przód": "predný", "przod": "predný", "przedni": "predný", "przednia": "predná", "przednie": "predné",
+    "przednich": "predných", "przedniego": "predného", "przedniej": "prednej",
+    "tył": "zadný", "tyl": "zadný", "tylny": "zadný", "tylna": "zadná", "tylne": "zadné",
+    "tylnych": "zadných", "tylnego": "zadného", "tylnej": "zadnej",
+    "góra": "horný", "górny": "horný", "górna": "horná", "górne": "horné",
+    "dół": "spodný", "dolny": "spodný", "dolna": "spodná", "dolne": "spodné",
+    "środkowy": "stredný", "środkowa": "stredová", "środkowe": "stredové",
+    "boczny": "bočný", "boczna": "bočná", "boczne": "bočné", "bocznych": "bočných",
+    "wewnętrzny": "vnútorný", "wewnętrzna": "vnútorná", "wewnętrzne": "vnútorné",
+    "zewnętrzny": "vonkajší", "zewnętrzna": "vonkajšia", "zewnętrzne": "vonkajšie",
+    "kierowcy": "vodiča", "pasażera": "spolujazdca", "trzecie": "tretie",
+    "hybryda": "Hybrid", "komplet": "komplet", "kompletny": "kompletný", "kompletna": "kompletná", "kompletne": "kompletné",
+    "oryginał": "originál", "oryginal": "originál", "oryginalny": "originálny", "oryginalna": "originálna",
+    "nowy": "nový", "nowa": "nová", "nowe": "nové",
+    "używany": "použitý", "uzywany": "použitý", "używana": "použitá", "używane": "použité",
+    "regenerowany": "repasovaný", "metalowe": "kovové", "plastikowe": "plastové", "gumowe": "gumové",
+    "fotochromatyczne": "samostmievacie", "sztuk": "ks", "sztuki": "ks",
+    "drzwi": "dvere", "błotnik": "blatník", "blotnik": "blatník", "błotnika": "blatníka", "blotnika": "blatníka",
+    "zderzak": "nárazník", "zderzaka": "nárazníka", "maska": "kapota", "maski": "kapoty",
+    "klapa": "veko kufra", "klapy": "veka kufra", "pokrywy": "veka", "bagażnik": "kufor", "bagażnika": "kufra",
+    "dach": "strecha", "szyba": "sklo", "szyby": "skla", "podszybie": "torpédo pod čelné sklo", "podszybia": "torpéda",
+    "lusterko": "zrkadlo", "lampa": "svetlo", "lampę": "svetlo", "lampka": "lampička", "reflektor": "svetlomet",
+    "kierunkowskaz": "smerovka", "kierunkowskazu": "smerovky", "oświetlenia": "osvetlenia",
+    "zamek": "zámok", "zamka": "zámku", "klamka": "kľučka", "zawias": "pánt", "podnośnik": "sťahovačka",
+    "siłownik": "vzpera", "nadkole": "podblatník", "listwa": "lišta", "listwy": "lišty",
+    "atrapa": "mriežka", "kratka": "mriežka", "zaślepka": "záslepka", "osłona": "kryt", "oslona": "kryt",
+    "uchwyt": "držiak", "wspornik": "konzola", "ślizg": "klzný držiak", "podstawa": "držiak",
+    "belka": "výstuha", "emblemat": "znak", "ramka": "rámik", "zakończenie": "zakončenie",
+    "wypełnienie": "výplň", "wypelnienie": "výplň", "wygłuszenie": "odhlučnenie", "wygluszenie": "odhlučnenie",
+    "podłogi": "podlahy", "wnętrza": "interiéru", "wnetrza": "interiéru", "pojazdu": "vozidla", "styropian": "polystyrén",
+    "wycieraczka": "stierač", "wycieraczki": "stierača", "wycieraczek": "stieračov",
+    "ramię": "ramienko", "ramienia": "ramienka", "mechanizm": "mechanizmus", "szyna": "koľajnica", "prowadnica": "vodiaca lišta",
+    "przycisk": "tlačidlo", "przełącznik": "prepínač", "przelacznik": "prepínač", "manetka": "páčka",
+    "stacyjka": "spínacia skrinka", "stacyjki": "spínacej skrinky", "wiązka": "kabeláž", "wiazka": "kabeláž",
+    "wtyczka": "konektor", "gniazdo": "zásuvka", "gniazdko": "zásuvka", "ładowania": "nabíjania",
+    "baterii": "batérie", "akumulator": "autobatéria", "akumulatora": "akumulátora",
+    "czujnik": "snímač", "sterownik": "riadiaca jednotka", "komputer": "riadiaca jednotka",
+    "moduł": "modul", "modul": "modul", "przekaźnik": "relé", "bezpiecznik": "poistka",
+    "opornica": "odpor", "opornik": "odpor", "wyświetlacz": "displej", "licznik": "prístrojový panel",
+    "zegary": "prístrojový panel", "głośnik": "reproduktor", "radio": "autorádio",
+    "rozrusznik": "štartér", "alternator": "alternátor", "cewka": "cievka", "świeca": "sviečka",
+    "taśma": "krúžok", "zwijak": "krúžok", "amortyzator": "tlmič", "sprężyna": "pružina",
+    "wahacz": "rameno nápravy", "zwrotnica": "tehlica", "piasta": "náboj", "łożysko": "ložisko",
+    "półoś": "poloos", "przegub": "kĺb", "krzyżak": "kĺb", "kolumna": "stĺpik", "kolumny": "stĺpika",
+    "kierownica": "volant", "kierownicy": "volantu", "przekładnia": "prevodka riadenia", "maglownica": "hrebeňové riadenie",
+    "wspomaganie": "posilňovač riadenia", "wspomagania": "posilňovača riadenia",
+    "zacisk": "brzdový strmeň", "tarcza": "brzdový kotúč", "tarcze": "brzdové kotúče",
+    "klocek": "brzdová doštička", "klocki": "brzdové doštičky", "felga": "disk kolesa",
+    "koło": "koleso", "koła": "kolesa", "kół": "kolies", "nakrętki": "matice", "śruby": "skrutky",
+    "silnik": "motor", "silnika": "motora", "silniczek": "motorček", "skrzynia": "prevodovka", "skrzyni": "prevodovky",
+    "sprzęgło": "spojka", "chłodnica": "chladič", "chłodnic": "chladičov", "chłodzenia": "chladenia",
+    "wentylator": "ventilátor", "wentylatora": "ventilátora", "dmuchawy": "ventilátora", "nadmuchu": "kúrenia",
+    "nagrzewnica": "kúrenie", "parownik": "výparník", "sprężarka": "kompresor", "klimatyzacji": "klimatizácie",
+    "pompa": "čerpadlo", "zbiornik": "nádrž", "zbiornika": "nádrže", "zbiorniczek": "nádržka",
+    "korek": "viečko", "wlewu": "plnenia", "płynu": "kvapaliny", "wody": "vody", "oleju": "oleja",
+    "paliwa": "paliva", "powietrza": "vzduchu", "ciśnienia": "tlaku", "podciśnienia": "podtlaku",
+    "przewód": "hadica", "przewod": "hadica", "rura": "trubka", "rurka": "trubka", "wąż": "hadica",
+    "zawór": "ventil", "zaworów": "ventilov", "przepustnica": "škrtiaca klapka", "przepływomierz": "váha vzduchu",
+    "wtryskiwacz": "vstrekovač", "wtryski": "vstrekovače", "wtrysk": "vstrekovač",
+    "turbosprężarka": "turbodúchadlo", "tłumik": "tlmič výfuku", "katalizator": "katalyzátor",
+    "uszczelka": "tesnenie", "uszczelniacz": "gufero", "obudowa": "teleso", "głowicy": "hlavy valcov",
+    "rozrządu": "rozvodov", "łańcuch": "reťaz", "napinacz": "napínač", "bagnet": "mierka oleja",
+    "fotel": "sedadlo", "fotela": "sedadla", "kanapa": "zadná lavica", "kanapy": "zadnej lavice",
+    "podłokietnik": "lakťová opierka", "schowek": "odkladacia schránka", "dywanik": "koberček",
+    "dywaniki": "rohože", "półka": "plato", "kontroli": "kontroly", "trakcji": "trakcie",
 }
 
 _PRESERVE_UPPER = {
@@ -785,8 +441,8 @@ _PRESERVE_UPPER = {
     "RCZ", "KB", "HC",
 }
 
-# Krátke poľské markery, ktoré by po preklade nemali ostať (na diagnostiku/testy)
 POLISH_LEAK_WORDS = {
+    "wałek", "walek", "wysprzęglik", "wysprzeglik", "spinka", "drut", "rury", "holowania", "poduszka",
     "przycisk", "przełącznik", "przelacznik", "manetka", "stacyjka", "wiązka",
     "czujnik", "osłona", "uchwyt", "wspornik", "przewód", "zbiornik", "zbiorniczek",
     "korek", "klamka", "podnośnik", "szyba", "szyby", "lusterko", "zderzak",
@@ -800,33 +456,24 @@ POLISH_LEAK_WORDS = {
     "przednich", "czołowej", "baterii", "trakcyjnej", "hybrydowej", "wnętrza",
     "wnetrza", "podłogi", "pojazdu", "grodziowej", "siedziska", "kanapy",
     "rurka", "rura", "rygla", "pokrywy", "akumulatora", "metalowe", "plastikowe",
-    "fotochromatyczne", "wewnętrzne", "trzecie", "boczna",
+    "fotochromatyczne", "wewnętrzne", "trzecie", "boczna", "listwa",
 }
 
-# Páry blízkych synoním, ktoré vznikajú z poľského SEO zreťazenia
 _SYNONYM_COLLAPSE: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"\btla[čc]idlo\s+prep[íi]na[čc]\b", re.I), "tlačidlo"),
     (re.compile(r"\bprep[íi]na[čc]\s+tla[čc]idlo\b", re.I), "tlačidlo"),
     (re.compile(r"\bklzn[ýy]\s+dr[žz]iak\s+dr[žz]iak\b", re.I), "klzný držiak"),
     (re.compile(r"\bdr[žz]iak\s+dr[žz]iak\b", re.I), "držiak"),
     (re.compile(r"\bkryt\s+z[áa]slepka\b", re.I), "krytka"),
-    (re.compile(r"\bkrytka\s+z[áa]slepka\b", re.I), "krytka"),
     (re.compile(r"\btrubka\s+hadica\b", re.I), "trubka"),
     (re.compile(r"\bhadica\s+trubka\b", re.I), "trubka"),
-    (re.compile(r"\bk[ĺl]b\s+k[ĺl]b\b", re.I), "kĺb"),
-    (re.compile(r"\bkr[úu][žz]ok\s+kr[úu][žz]ok\b", re.I), "krúžok"),
-    (re.compile(r"\bz[áa]suvka\s+z[áa]suvka\b", re.I), "zásuvka"),
     (re.compile(r"\bmodu[łl]\s+riadiaca\s+jednotka\b", re.I), "riadiaca jednotka"),
-    # Zjednotenie zdvojených rodových variantov strán/polôh (napr. „pravé pravá“, „ľavá ľavé“)
     (re.compile(r"\b(prav[ýáé])\s+prav[ýáé]\b", re.I), r"\1"),
     (re.compile(r"\b([ľl]av[ýáé])\s+[ľl]av[ýáé]\b", re.I), r"\1"),
     (re.compile(r"\b(predn[ýáé])\s+predn[ýáé]\b", re.I), r"\1"),
     (re.compile(r"\b(zadn[ýáé])\s+zadn[ýáé]\b", re.I), r"\1"),
     (re.compile(r"\b(predn[ýáé])\s+([ľl]av[ýáé]|prav[ýáé])\s+predn[ýáé]\b", re.I), r"\1 \2"),
     (re.compile(r"\b(zadn[ýáé])\s+([ľl]av[ýáé]|prav[ýáé])\s+zadn[ýáé]\b", re.I), r"\1 \2"),
-    (re.compile(r"\b(zadn[ée]\s+svetlo)\s+([ľl]av[ýáé]|prav[ýáé])\s+zadn[ýáé]\b", re.I), r"\1 \2"),
-    (re.compile(r"\b(predn[ýáé]\s+n[áa]razn[íi]k[a]?)\s+predn[ýáé]\b", re.I), r"\1"),
-    (re.compile(r"\b(zadn[ýáé]\s+n[áa]razn[íi]k[a]?)\s+zadn[ýáé]\b", re.I), r"\1"),
 ]
 
 _STRIP_CONDITION_RE = re.compile(
@@ -835,31 +482,24 @@ _STRIP_CONDITION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Slovník bežných už preložených SK slov, ktoré nechceme posielať do PL->SK MT (aby ich MT nepoplietlo)
+_PROTECT_EXISTING_SK_RE = re.compile(
+    r"\b(?:blatn[íi]k[a]?|n[áa]razn[íi]k[a]?|kapot[ay]|stiera[čc][a]?|zrkadl[oa]|tla[čc]idl[oa]|"
+    r"sn[íi]ma[čc]|dr[žz]iak|odhlu[čc]nenie|v[ýy]pl[ňn]|torp[ée]d[oa]|svetlomet|smerovk[ay]|"
+    r"vstrekova[čc][e]?|prevodovk[ay]|riadiaca\s+jednotka|vzduchov[ýy]\s+filter|olejov[ýy]\s+filter|"
+    r"va[čc]kov[ýy]\s+hriade[ľl]|airbag\s+spolujazdca|airbag\s+vodi[čc]a|spojkov[ée]\s+vyp[íi]nacie\s+lo[žz]isko|"
+    r"spona\s*/\s*poistn[ýy]\s+dr[ôo]t\s+trubky|sada\s+na\s+[ťt]ahanie\s+[ťt]a[žz]n[ée]\s+oko\s+h[áa]k)\b",
+    re.IGNORECASE,
+)
 
-def translate_pl_to_sk(
-    title_pl: str,
-    *,
-    condition: Optional[str] = None,
-    strip_condition_tokens: bool = False,
-) -> str:
-    """Preloží poľský názov autodielu do čistej slovenčiny bez poľských slov a duplicít."""
-    raw = html.unescape(str(title_pl or "")).strip()
-    if not raw:
-        return ""
 
-    text = re.sub(r">(\S)", r"> \1", raw)
-    text = re.sub(r"\bOpel\s+l\s+Corsa\b", "Opel Corsa", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s+", " ", text).strip()
-
-    if strip_condition_tokens:
-        text = _STRIP_CONDITION_RE.sub("", text)
-        text = re.sub(r"\s+", " ", text).strip()
-
-    # 1) Viacslovné frázy
+def _apply_local_dict_and_cleanup(text: str) -> str:
+    """Aplikuje lokálny PL->SK slovník, opravy auto-termínov, normalizáciu skratiek a deduplikáciu."""
     for rx, repl in _COMPILED_PHRASES:
         text = rx.sub(repl, text)
+    for rx, repl in _POST_MT_FIXES:
+        text = rx.sub(repl, text)
 
-    # 2) Jednotlivé slová
     tokens = text.split(" ")
     out_tokens: List[str] = []
     for tok in tokens:
@@ -885,15 +525,70 @@ def translate_pl_to_sk(
 
     result = re.sub(r"\s+", " ", " ".join(out_tokens)).strip()
 
-    # 3) Čistenie duplicitných slov a zdvojených synoním/smerov
     for rx, repl in _SYNONYM_COLLAPSE:
         result = rx.sub(repl, result)
     result = re.sub(r"\b(\w+)(\s+\1)+\b", r"\1", result, flags=re.IGNORECASE)
     result = re.sub(r"\s*[,;|/]+\s*$", "", result)
     result = re.sub(r"\s{2,}", " ", result).strip()
 
+    # Odstrániť prípadné zvyškové poľské znaky (ak by sa objavil vzácny vlastný tvar)
+    if _POLISH_DIACRITICS_RE.search(result):
+        result = result.translate(str.maketrans("łąęśćźżńŁĄĘŚĆŹŻŃ", "laesczznLAESCZZN"))
+
     if result:
         result = result[0].upper() + result[1:]
+    return result
+
+
+def translate_pl_to_sk(
+    title_pl: str,
+    *,
+    condition: Optional[str] = None,
+    strip_condition_tokens: bool = False,
+    use_mt: bool = True,
+) -> str:
+    """Preloží poľský názov autodielu do prirodzenej slovenčiny (MT + auto-glosár + fallback)."""
+    raw = html.unescape(str(title_pl or "")).strip()
+    if not raw:
+        return ""
+
+    text = re.sub(r">(\S)", r"> \1", raw)
+    text = re.sub(r"\bOpel\s+l\s+Corsa\b", "Opel Corsa", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    if strip_condition_tokens:
+        text = _STRIP_CONDITION_RE.sub("", text)
+        text = re.sub(r"\s+", " ", text).strip()
+
+    # Predbežná oprava známych zmiešaných PL/SK a špecifických auto-fráz pred MT
+    text = re.sub(r"\bwa[łl]ek\s+(?:rozrz[ąa]du|rozvodov)\b", "vačkový hriadeľ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bpoduszka\s+(?:pasa[żz]era|spolujazdca)\s+air\s*bag\b", "airbag spolujazdca", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bpoduszka\s+(?:kierowcy|vodi[čc]a)\s+air\s*bag\b", "airbag vodiča", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bwysprz[ęe]glik\b", "spojkové vypínacie ložisko", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bspinka\s+drut\s+rury\b", "spona / poistný drôt trubky", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(?:zestaw|sada)\s+do\s+holowania\s+ucho\s+hak\b", "sada na ťahanie ťažné oko hák", text, flags=re.IGNORECASE)
+
+    # 1) Ochrana OEM čísel, modelov, značiek a už preložených SK auto-slov
+    protected, saved_tokens = _protect_tokens(text)
+
+    def _protect_sk(m: re.Match) -> str:
+        idx = len(saved_tokens)
+        saved_tokens.append(m.group(0))
+        return f"ZQX{idx}Z"
+
+    protected = _PROTECT_EXISTING_SK_RE.sub(_protect_sk, protected)
+
+    # 2) Pokus o plný neurónový preklad PL -> SK (ak v texte ostali nechránené slová)
+    unprotected_letters = re.sub(r"ZQX\d+Z", "", protected)
+    mt_result: Optional[str] = None
+    if use_mt and re.search(r"[A-Za-ząćęłńóśźżĄĆĘŁŃÓŚŹŻ]{2,}", unprotected_letters):
+        mt_raw = _machine_translate_pl_sk(protected)
+        if mt_raw:
+            mt_result = _restore_tokens(mt_raw, saved_tokens)
+
+    # 3) Post-MT auto-glosár & čistenie (alebo offline fallback na lokálny slovník)
+    working = mt_result if mt_result else text
+    result = _apply_local_dict_and_cleanup(working)
 
     if condition == "new" and "nový" not in result.lower():
         result = f"{result} (Nový originálny diel)"
@@ -904,9 +599,11 @@ def translate_pl_to_sk(
 
 
 def find_untranslated_polish(text: str) -> List[str]:
-    """Vráti zoznam podozrivých nepreložených poľských slov v texte (pre testy a audit)."""
-    words = re.findall(r"[A-Za-ząćęłńóśźżĄĆĘŁŃÓŚŹŻ]+", text or "")
+    """Vráti zoznam podozrivých nepreložených poľských slov alebo poľskej diakritiky v texte."""
     hits: List[str] = []
+    if _POLISH_DIACRITICS_RE.search(text or ""):
+        hits.append("polish_diacritics")
+    words = re.findall(r"[A-Za-ząćęłńóśźżĄĆĘŁŃÓŚŹŻ]+", text or "")
     for w in words:
         lw = w.lower()
         if lw in POLISH_LEAK_WORDS and lw not in hits:
