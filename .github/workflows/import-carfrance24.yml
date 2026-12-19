@@ -1,11 +1,14 @@
 name: Import Carfrance24 (Shoper PL)
 
 on:
-  schedule:
-    # Nočný dávkový import skladových produktov (02:15 UTC = 03:15 CET)
-    - cron: "15 2 * * *"
-    # Pravidelná synchronizácia skladu (každých 6 hodín)
-    - cron: "30 5,11,17,23 * * *"
+  # Plánovač (schedule) vypnutý 2026-12-19: Cloudflare na carfrance24.pl vracia
+  # HTTP 403 Managed Challenge pre IP adresy GitHub Actions (Azure). Ostrý import
+  # a synchronizácia bežia priamo z boxu. Ručné spustenie ostáva dostupné.
+  # schedule:
+  #   # Nočný dávkový import skladových produktov (02:15 UTC = 03:15 CET)
+  #   - cron: "15 2 * * *"
+  #   # Pravidelná synchronizácia skladu (každých 6 hodín)
+  #   - cron: "30 5,11,17,23 * * *"
   workflow_dispatch:
     inputs:
       mode:
