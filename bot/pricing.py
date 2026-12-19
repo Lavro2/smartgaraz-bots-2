@@ -288,6 +288,38 @@ def calculate_retail_mopar(net_cost: float) -> PricingResult:
     )
 
 
+def calculate_retail_carfrance24(cost_eur_with_vat: float) -> PricingResult:
+    """Carfrance24 (PL): cena je už s DPH (prepočítaná z PLN cez ECB kurz).
+
+    Lavro s.r.o. nie je platca DPH → nepridávame ďalšiu DPH.
+    Predajná cena = (eur_nc + 0,60 €) × 2,00 (100 % marža), zaokrúhlené nahor na ,90.
+    """
+    margin = _f("CARFRANCE24_MARGIN_PERCENT", 100.0)
+    shipping = _f("CARFRANCE24_SHIPPING_FLAT", 0.60)
+    ending = _f("PRICE_ENDING", 0.90)
+    min_profit = _f("MIN_MARGIN_EUR", 1.50)
+
+    cost_base = float(cost_eur_with_vat)
+    base = cost_base + shipping
+    raw = base * (1.0 + margin / 100.0)
+    if raw - cost_base < min_profit:
+        raw = cost_base + min_profit
+    retail = round_psychological(raw, ending)
+    profit = round(retail - cost_base - shipping, 2)
+    return PricingResult(
+        cost_price=round(cost_base, 2),
+        shipping=round(shipping, 2),
+        margin_percent=margin,
+        retail_price=retail,
+        profit_eur=profit,
+    )
+
+
+def is_carfrance24_source(source: str = "", brand: str = "", name: str = "") -> bool:
+    blob = f"{source} {brand} {name}".lower()
+    return "carfrance24" in blob or "carfrance" in blob
+
+
 def calculate_retail_ideo(cost_with_vat: float) -> PricingResult:
     """ideo dealer: náklad = cena s DPH (nie sme platcovia), predaj = +30 %, nahor na ,90."""
     margin = _f("IDEO_MARGIN_PERCENT", 30.0)
@@ -389,6 +421,12 @@ def calculate_retail(
     if supplier and is_mopar_source(source=supplier, brand=brand, name=name):
         return _enforce_min_profit(
             calculate_retail_mopar(cost),
+            cost_with_vat_for(cost, supplier, name, brand),
+            ending=price_ending,
+        )
+    if supplier and is_carfrance24_source(source=supplier, brand=brand, name=name):
+        return _enforce_min_profit(
+            calculate_retail_carfrance24(cost),
             cost_with_vat_for(cost, supplier, name, brand),
             ending=price_ending,
         )
