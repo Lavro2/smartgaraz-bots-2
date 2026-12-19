@@ -484,7 +484,7 @@ _STRIP_CONDITION_RE = re.compile(
 
 # Slovník bežných už preložených SK slov, ktoré nechceme posielať do PL->SK MT (aby ich MT nepoplietlo)
 _PROTECT_EXISTING_SK_RE = re.compile(
-    r"\b(?:blatn[íi]k[a]?|n[áa]razn[íi]k[a]?|kapot[ay]|stiera[čc][a]?|zrkadl[oa]|tla[čc]idl[oa]|"
+    r"\b(?:krytk?[ay]?|li[šs]t[ay]|p[áa]nt[y]?|z[áa]mok|k[ľl]u[čc]k[ay]|poistk[ay]|rel[ée]|k[áa]bel|trubk[ay]|hadic[ae]|n[áa]dr[žz]k[ay]|vie[čc]k[oa]|ventil[áa]tor[a]?|chladi[čc][a]?|tlmi[čc]|pru[žz]in[ay]|ramienk[oa]|sp[äa]tn[ée]|svetl[oa]|lampi[čc]k[ay]|tesnenie|lo[žz]isk[oa]|koles[oa]|volant[u]?|sedadl[oa]|dvere|skl[oa]|motor[a]?|v[ýy]stuh[ay]|podblatn[íi]k|k[úu]renie|odpor|blatn[íi]k[a]?|n[áa]razn[íi]k[a]?|kapot[ay]|stiera[čc][a]?|zrkadl[oa]|tla[čc]idl[oa]|"
     r"sn[íi]ma[čc]|dr[žz]iak|odhlu[čc]nenie|v[ýy]pl[ňn]|torp[ée]d[oa]|svetlomet|smerovk[ay]|"
     r"vstrekova[čc][e]?|prevodovk[ay]|riadiaca\s+jednotka|vzduchov[ýy]\s+filter|olejov[ýy]\s+filter|"
     r"va[čc]kov[ýy]\s+hriade[ľl]|airbag\s+spolujazdca|airbag\s+vodi[čc]a|spojkov[ée]\s+vyp[íi]nacie\s+lo[žz]isko|"
