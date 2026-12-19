@@ -53,6 +53,7 @@ if _BOT_DIR not in sys.path:
 
 import pricing  # noqa: E402
 import shop_guard  # noqa: E402
+import pl_sk_translate  # noqa: E402
 import taxonomy  # noqa: E402
 
 LOG = logging.getLogger("import_toyo_parts")
@@ -679,43 +680,7 @@ _PRESERVE_UPPER = {
 
 def translate_pl_to_sk(title_pl: str) -> str:
     """Preloží poľský názov dielu z toyo-parts.pl do čistej slovenčiny."""
-    raw = html.unescape(str(title_pl or "")).strip()
-    if not raw:
-        return ""
-    text = re.sub(r"\s+", " ", raw)
-
-    for pl_phrase, sk_phrase in sorted(PL_TO_SK_PHRASES, key=lambda kv: len(kv[0]), reverse=True):
-        text = re.sub(
-            r"(?<!\w)" + re.escape(pl_phrase) + r"(?!\w)",
-            sk_phrase,
-            text,
-            flags=re.IGNORECASE,
-        )
-
-    tokens = text.split(" ")
-    out_tokens: List[str] = []
-    for tok in tokens:
-        clean = tok.strip(" ,;:-/()[]")
-        low = clean.lower()
-        if low in PL_TO_SK_WORDS:
-            repl = PL_TO_SK_WORDS[low]
-            tok_out = re.sub(re.escape(clean), repl, tok, count=1) if clean else tok
-            out_tokens.append(tok_out)
-        else:
-            upper_clean = clean.upper()
-            if upper_clean in _PRESERVE_UPPER or re.fullmatch(r"[A-Z]{1,3}\d+[A-Z0-9\-]*", upper_clean):
-                out_tokens.append(tok.upper() if tok.isupper() else tok)
-            elif tok.isupper() and len(clean) >= 3:
-                out_tokens.append(tok.capitalize())
-            else:
-                out_tokens.append(tok)
-
-    result = re.sub(r"\s+", " ", " ".join(out_tokens)).strip()
-    result = re.sub(r"\b(\w+)(\s+\1)+\b", r"\1", result, flags=re.IGNORECASE)
-    if result:
-        result = result[0].upper() + result[1:]
-    return result
-
+    return pl_sk_translate.translate_pl_to_sk(title_pl)
 
 # ---------------------------------------------------------------------------
 # Presná kategorizácia do slovenskej taxonómie SMARTgaráž (bot/taxonomy.py)
@@ -1332,8 +1297,19 @@ class SmartGarazWC:
             key = (self._norm_cat(seg), parent_id)
             cid = self._cat_cache.get(key)
             if cid is None:
-                created = self._req("POST", "products/categories", json={"name": seg, "parent": parent_id})
-                cid = int(created["id"])
+                try:
+                    created = self._req("POST", "products/categories", json={"name": seg, "parent": parent_id})
+                    cid = int(created["id"])
+                except (requests.HTTPError, RuntimeError) as exc:
+                    body = ""
+                    resp_obj = getattr(exc, "response", None)
+                    if resp_obj is not None:
+                        body = getattr(resp_obj, "text", "") or ""
+                    err_text = f"{exc} {body}"
+                    m = re.search(r'"(?:resource_id|term_id)"\s*:\s*(\d+)', err_text)
+                    if "term_exists" not in err_text or not m:
+                        raise
+                    cid = int(m.group(1))
                 self._cat_cache[key] = cid
             parent_id = cid
             leaf_id = cid

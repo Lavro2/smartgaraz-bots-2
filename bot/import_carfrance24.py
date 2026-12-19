@@ -49,6 +49,7 @@ if str(BOT_DIR) not in sys.path:
 
 from pricing import calculate_retail  # noqa: E402
 import shop_guard  # noqa: E402
+import pl_sk_translate  # noqa: E402
 from sk_part_names import normalize_part_name  # noqa: E402
 from taxonomy import match_keyword_category, sanitize_category_path  # noqa: E402
 
@@ -499,14 +500,12 @@ def translate_pl_to_sk(name: str, condition: Optional[str] = None) -> str:
     """Preloží poľský názov dielu z Carfrance24 do čistej slovenčiny."""
     if not name:
         return ""
-    out = html.unescape(str(name)).strip()
-    out = re.sub(r">(\S)", r"> \1", out)
-    out = re.sub(r"\bOpel\s+l\s+Corsa\b", "Opel Corsa", out, flags=re.IGNORECASE)
-
-    for rx, rep in _PL_TO_SK_COMPILED:
-        out = rx.sub(rep, out)
-
-    out = normalize_part_name(out)
+    translated = pl_sk_translate.translate_pl_to_sk(
+        name,
+        condition=None,
+        strip_condition_tokens=True,
+    )
+    out = normalize_part_name(translated)
     out = re.sub(r"\s*[,;|/]+\s*$", "", out)
     out = re.sub(r"\s{2,}", " ", out).strip()
     if out and out[0].islower():
@@ -517,7 +516,6 @@ def translate_pl_to_sk(name: str, condition: Optional[str] = None) -> str:
     elif condition == "used" and "použitý" not in out.lower():
         out = f"{out} (Použitý diel)"
     return out
-
 
 # ---------------------------------------------------------------------------
 # Category normalization → SMARTgaráž Slovak taxonomy (bot/taxonomy.py)
@@ -1063,8 +1061,19 @@ class WooClient:
                         cat_id = int(row["id"])
                         break
                 if not cat_id:
-                    created = self._req("POST", "products/categories", json={"name": name, "parent": parent_id})
-                    cat_id = int(created["id"])
+                    try:
+                        created = self._req("POST", "products/categories", json={"name": name, "parent": parent_id})
+                        cat_id = int(created["id"])
+                    except (RuntimeError, requests.HTTPError) as exc:
+                        body = ""
+                        resp_obj = getattr(exc, "response", None)
+                        if resp_obj is not None:
+                            body = getattr(resp_obj, "text", "") or ""
+                        err_text = f"{exc} {body}"
+                        m = re.search(r'"(?:resource_id|term_id)"\s*:\s*(\d+)', err_text)
+                        if "term_exists" not in err_text or not m:
+                            raise
+                        cat_id = int(m.group(1))
                 self._cat_cache[key] = cat_id
             ids.append({"id": cat_id})
             parent_id = cat_id
