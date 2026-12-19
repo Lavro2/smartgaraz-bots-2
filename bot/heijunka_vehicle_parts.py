@@ -34,6 +34,8 @@ REPORTS = ROOT / "reports"
 # Trvalý skip (prežije --reset-failed). Prefix match na _job_key.
 PERMANENT_SKIP_PREFIXES = (
     "audi|q7|3.0 TDI|",
+    # Tesla Model 3 (electric) — LKQ garage nemá match pre 'model 3'
+    "tesla|model 3|electric|",
 )
 
 def _expand_cats(
@@ -605,6 +607,19 @@ def _is_permanent_skip(key: str) -> bool:
     return any(key.startswith(p) for p in PERMANENT_SKIP_PREFIXES)
 
 
+def _is_permanent_finder_error(err: str) -> bool:
+    """LKQ katalóg nemá daný model/motor/kategóriu → trvalý skip (opakovanie každú noc nepomôže).
+    Session/login/empty-API chyby sú dočasné a NIE sú permanent."""
+    if not err:
+        return False
+    return (
+        "Žiadny motor pre" in err
+        or "no engine" in err.lower()
+        or "Nenašiel som match pre" in err
+        or "Nenašiel som (ani nested) match pre" in err
+    )
+
+
 def _load_state() -> Dict[str, Any]:
     if STATE_PATH.exists():
         try:
@@ -972,12 +987,17 @@ def main() -> int:
     # Doplň permanent skip do failed, aby nikdy nešli do pending
     for j in list(WAVE3_ALL_CARS) + list(WAVE6_MOPUP) + list(DEFAULT_QUEUE):
         k = _job_key(j)
-        if _is_permanent_skip(k) and k not in failed:
-            failed[k] = {
-                "at": datetime.now(timezone.utc).isoformat(),
-                "error": "permanent skip",
-                "permanent": True,
-            }
+        if _is_permanent_skip(k):
+            existing = failed.get(k)
+            if not isinstance(existing, dict) or not existing.get("permanent"):
+                failed[k] = {
+                    "at": (existing.get("at") if isinstance(existing, dict) else None)
+                    or datetime.now(timezone.utc).isoformat(),
+                    "error": (existing.get("error") if isinstance(existing, dict) else None)
+                    or "permanent skip",
+                    "permanent": True,
+                    "status": "skipped",
+                }
     url_cache = state.setdefault("url_cache", {})
     if args.reopen_zero_pub:
         drop = [k for k, v in done.items() if int(v.get("published") or 0) == 0]
@@ -1126,9 +1146,10 @@ def main() -> int:
             row["error"] = str(exc)
             if not args.dry_run:
                 failed[key] = {"at": datetime.now(timezone.utc).isoformat(), "error": str(exc)}
-                # LKQ has no such engine for the model: a data gap, retrying every night never helps.
-                if "Žiadny motor pre" in str(exc) or "no engine" in str(exc):
+                # LKQ has no such model/engine/category: a data gap, retrying every night never helps.
+                if _is_permanent_finder_error(str(exc)):
                     failed[key]["permanent"] = True
+                    failed[key]["status"] = "skipped"
                     row["permanent"] = True
         results.append(row)
         _save_state(state)
@@ -1155,12 +1176,14 @@ def main() -> int:
             lines.append(f"  - {r['url']}")
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     LOGGER.info("report %s", report)
+    if not args.dry_run:
+        _save_state(state)
     LOGGER.info("stav %s (done=%d failed=%d)", STATE_PATH, len(done), len(failed))
     # Heijunka: jeden padnutý leaf (napr. chýbajúca LKQ kategória) nemá zabíjať večer.
     ok_n = sum(1 for r in results if r.get("ok"))
     if not results or ok_n > 0:
         return 0
-    # Only "LKQ has no such engine" gaps (marked permanent, never retried) are not a run failure.
+    # Permanent LKQ catalog gaps (missing model/engine/category, never retried) are not a run failure.
     if all(r.get("permanent") for r in results if not r.get("ok")):
         return 0
     return 1
