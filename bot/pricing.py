@@ -298,6 +298,38 @@ def calculate_retail_ideo(cost_with_vat: float) -> PricingResult:
                          retail_price=retail, profit_eur=round(retail - cost_base, 2))
 
 
+def calculate_retail_toyo_parts(
+    cost_eur_with_vat: float,
+    *,
+    margin_percent: Optional[float] = None,
+    shipping_flat: Optional[float] = None,
+    price_ending: Optional[float] = None,
+) -> PricingResult:
+    """toyo-parts.pl: ceny sú v PLN s DPH; po prepočte kurzom ECB na EUR s DPH
+    (Lavro nie je platca DPH → žiadna ďalšia DPH) platí 100 % marža:
+      predajná = (eur_nc + 0,60) × 2,00, zaokrúhlené nahor na ,90.
+    """
+    margin = margin_percent if margin_percent is not None else _f("TOYO_PARTS_MARGIN_PERCENT", 100.0)
+    shipping = shipping_flat if shipping_flat is not None else _f("TOYO_PARTS_SHIPPING_FLAT", _f("SHIPPING_FLAT", 0.60))
+    ending = price_ending if price_ending is not None else _f("PRICE_ENDING", 0.90)
+    cost_base = float(cost_eur_with_vat)
+    raw = (cost_base + shipping) * (1.0 + margin / 100.0)
+    retail = round_psychological(raw, ending)
+    profit = round(retail - cost_base - shipping, 2)
+    return PricingResult(
+        cost_price=round(cost_base, 2),
+        shipping=round(shipping, 2),
+        margin_percent=margin,
+        retail_price=retail,
+        profit_eur=profit,
+    )
+
+
+def is_toyo_parts_source(source: str = "", brand: str = "", name: str = "") -> bool:
+    blob = f"{source} {brand} {name}".lower().replace("_", "-")
+    return any(k in blob for k in ("toyo-parts", "toyoparts"))
+
+
 def is_mopar_source(source: str = "", brand: str = "", name: str = "") -> bool:
     blob = f"{source} {brand} {name}".lower()
     return any(k in blob for k in ("mopar", "maxpro", "ptak"))
@@ -389,6 +421,18 @@ def calculate_retail(
     if supplier and is_mopar_source(source=supplier, brand=brand, name=name):
         return _enforce_min_profit(
             calculate_retail_mopar(cost),
+            cost_with_vat_for(cost, supplier, name, brand),
+            ending=price_ending,
+        )
+    # toyo-parts.pl: 100 % marža z EUR nákupu s DPH + paušál 0,60 €, nahor na ,90.
+    if supplier and is_toyo_parts_source(source=supplier, brand=brand, name=name):
+        return _enforce_min_profit(
+            calculate_retail_toyo_parts(
+                cost,
+                margin_percent=margin_percent,
+                shipping_flat=shipping_flat,
+                price_ending=price_ending,
+            ),
             cost_with_vat_for(cost, supplier, name, brand),
             ending=price_ending,
         )
