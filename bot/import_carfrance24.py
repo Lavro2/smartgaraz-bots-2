@@ -882,6 +882,50 @@ class ShoperClient:
             }
         )
         self._last_req_ts = 0.0
+        self._use_primp = False
+        self._primp_client: Any = None
+
+    def _get_primp_client(self) -> Any:
+        if self._primp_client is not None:
+            return self._primp_client
+        try:
+            import primp  # type: ignore
+        except ImportError:
+            return None
+        for profile in ("chrome_145", "chrome_144", "chrome_143", "chrome_136", "random"):
+            try:
+                client = primp.Client(impersonate=profile, cookie_store=True, timeout=self.timeout_s)
+                # Warmup cookies na domovskej stránke (Cloudflare / Shoper session)
+                try:
+                    client.get("https://www.carfrance24.pl/")
+                except Exception:
+                    pass
+                self._primp_client = client
+                LOG.info("ShoperClient: aktivovaný TLS fallback cez primp (%s)", profile)
+                return client
+            except Exception:
+                continue
+        return None
+
+    def _fetch_via_primp(self, page: int, limit: int) -> Tuple[int, Any, Dict[str, str], str]:
+        client = self._get_primp_client()
+        if client is None:
+            return 0, None, {}, "primp_unavailable"
+        url = f"{self.base_url}?page={int(page)}&limit={int(limit)}"
+        resp = client.get(
+            url,
+            headers={
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "pl-PL,pl;q=0.9,sk;q=0.8,en;q=0.7",
+                "Referer": "https://www.carfrance24.pl/",
+            },
+        )
+        headers = {str(k).lower(): str(v) for k, v in dict(getattr(resp, "headers", {}) or {}).items()}
+        text = str(getattr(resp, "text", "") or "")
+        data = None
+        if resp.status_code == 200:
+            data = json.loads(text)
+        return int(resp.status_code), data, headers, text[:240]
 
     def _polite_sleep(self) -> None:
         if self.delay_s <= 0:
@@ -897,10 +941,49 @@ class ShoperClient:
             self._polite_sleep()
             self._last_req_ts = time.monotonic()
             try:
+                if self._use_primp:
+                    status, data, hdrs, snippet = self._fetch_via_primp(page, limit)
+                    if status == 200 and isinstance(data, dict):
+                        return data
+                    last_err = RuntimeError(
+                        f"primp HTTP {status} (server={hdrs.get('server')}, cf-mitigated={hdrs.get('cf-mitigated')}, cf-ray={hdrs.get('cf-ray')})"
+                    )
+                    wait = min(60.0, (2 ** attempt) * 2.0)
+                    LOG.warning(
+                        "Shoper(primp) page=%d HTTP %d (cf-mitigated=%s, server=%s) — pokus %d/%d, čakám %.1fs | body=%r",
+                        page, status, hdrs.get("cf-mitigated"), hdrs.get("server"),
+                        attempt + 1, self.max_retries, wait, snippet[:140],
+                    )
+                    time.sleep(wait)
+                    continue
+
                 resp = self.session.get(self.base_url, params=params, timeout=self.timeout_s)
                 if resp.status_code == 200:
                     return resp.json()
-                if resp.status_code in (403, 429, 500, 502, 503, 504):
+                if resp.status_code == 403:
+                    cf_mit = resp.headers.get("cf-mitigated")
+                    srv = resp.headers.get("server")
+                    cf_ray = resp.headers.get("cf-ray")
+                    LOG.warning(
+                        "Shoper page=%d HTTP 403 (server=%s, cf-mitigated=%s, cf-ray=%s) — skúšam primp TLS fallback | body=%r",
+                        page, srv, cf_mit, cf_ray, (resp.text or "")[:140],
+                    )
+                    status, data, hdrs, snippet = self._fetch_via_primp(page, limit)
+                    if status == 200 and isinstance(data, dict):
+                        self._use_primp = True
+                        return data
+                    last_err = RuntimeError(
+                        f"HTTP 403 (requests: cf-mitigated={cf_mit}; primp: status={status}, cf-mitigated={hdrs.get('cf-mitigated')}, cf-ray={hdrs.get('cf-ray')})"
+                    )
+                    wait = min(60.0, (2 ** attempt) * 2.0)
+                    LOG.warning(
+                        "Shoper(primp) page=%d po 403 vrátil HTTP %d (cf-mitigated=%s) — pokus %d/%d, čakám %.1fs | body=%r",
+                        page, status, hdrs.get("cf-mitigated"), attempt + 1, self.max_retries, wait, snippet[:140],
+                    )
+                    time.sleep(wait)
+                    continue
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    last_err = RuntimeError(f"HTTP {resp.status_code}")
                     wait = min(60.0, (2 ** attempt) * 2.0)
                     LOG.warning(
                         "Shoper page=%d HTTP %d — pokus %d/%d, čakám %.1fs",
@@ -909,7 +992,7 @@ class ShoperClient:
                     time.sleep(wait)
                     continue
                 resp.raise_for_status()
-            except (requests.RequestException, ValueError) as exc:
+            except (requests.RequestException, ValueError, Exception) as exc:
                 last_err = exc
                 wait = min(60.0, (2 ** attempt) * 2.0)
                 LOG.warning(

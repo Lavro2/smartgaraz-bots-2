@@ -263,5 +263,18 @@ class TestStateAndRunners(unittest.TestCase):
         self.assertEqual(instock_by_sku["CF24-32326"], 69.90)   # nový: +50 %
 
 
+    def test_shoper_client_403_falls_back_to_primp(self) -> None:
+        client = cf.ShoperClient(delay_s=0.0, max_retries=2)
+        resp_403 = MagicMock()
+        resp_403.status_code = 403
+        resp_403.headers = {"server": "cloudflare", "cf-mitigated": "challenge", "cf-ray": "test"}
+        resp_403.text = "Just a moment..."
+        client.session.get = MagicMock(return_value=resp_403)
+        client._fetch_via_primp = MagicMock(return_value=(200, {"count": 1, "pages": 1, "list": []}, {"server": "cloudflare"}, ""))
+        data = client.fetch_page(1, limit=5)
+        self.assertEqual(data["count"], 1)
+        self.assertTrue(client._use_primp)
+
+
 if __name__ == "__main__":
     unittest.main()
