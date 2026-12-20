@@ -67,6 +67,7 @@ CFG = {
 }
 STUCK_RUN_H = 6.5      # longest single job timeout is 360 min
 STUCK_MATRIX_RUN_H = 48  # hard upper cap for multi-shard matrix runs
+MATRIX_WORKFLOWS = {"catalog-matrix.yml"}
 STUCK_QUEUE_H = 12
 BAD = {"failure", "timed_out", "startup_failure"}
 
@@ -155,7 +156,7 @@ def stuck_runs() -> None:
                 continue
             wf_file = r["path"].split("/")[-1]
             stuck_age_h = age_h
-            if status == "in_progress" and age_h <= STUCK_MATRIX_RUN_H:
+            if status == "in_progress" and wf_file in MATRIX_WORKFLOWS and age_h <= STUCK_MATRIX_RUN_H:
                 # Matrix workflows (e.g. catalog-matrix.yml with 18 sequential/parallel shards)
                 # legitimately exceed 6.5 h overall while each individual shard stays well below 5.5 h.
                 # Only treat the run as stuck if an active job itself exceeded STUCK_RUN_H or no job is active.
