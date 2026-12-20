@@ -65,7 +65,8 @@ CFG = {
     "wurth-photo-backfill.yml": dict(window_h=8 * D + 8, streak=1, redispatch=True, heavy=True, inputs={"apply": "true"}, name="Würth fotky"),
     "reprice-min-profit.yml":   dict(window_h=8 * D + 8, streak=1, redispatch=True, heavy=True, inputs={"args": "--apply"}, name="Kontrola minimálnej marže"),
 }
-STUCK_RUN_H = 6.5      # longest job timeout is 360 min
+STUCK_RUN_H = 6.5      # longest single job timeout is 360 min
+STUCK_MATRIX_RUN_H = 48  # hard upper cap for multi-shard matrix runs
 STUCK_QUEUE_H = 12
 BAD = {"failure", "timed_out", "startup_failure"}
 
@@ -152,8 +153,32 @@ def stuck_runs() -> None:
             limit = STUCK_RUN_H if status == "in_progress" else STUCK_QUEUE_H
             if age_h <= limit:
                 continue
-            force = status == "in_progress" and age_h > limit + 2.5  # normal cancel didn't help last time
-            log(f"STUCK {r['path'].split('/')[-1]} run {r['id']} {status} {age_h:.1f} h → {'force-cancel' if force else 'cancel'}")
+            wf_file = r["path"].split("/")[-1]
+            stuck_age_h = age_h
+            if status == "in_progress" and age_h <= STUCK_MATRIX_RUN_H:
+                # Matrix workflows (e.g. catalog-matrix.yml with 18 sequential/parallel shards)
+                # legitimately exceed 6.5 h overall while each individual shard stays well below 5.5 h.
+                # Only treat the run as stuck if an active job itself exceeded STUCK_RUN_H or no job is active.
+                try:
+                    jobs = gh("GET", f"/repos/{REPO}/actions/runs/{r['id']}/jobs?filter=latest&per_page=100").get("jobs", [])
+                except Exception as e:
+                    log(f"  jobs check zlyhal pre run {r['id']}: {e}")
+                    continue
+                active_ages = [
+                    (NOW - ts(j.get("started_at") or j.get("created_at"))).total_seconds() / 3600
+                    for j in jobs
+                    if j.get("status") == "in_progress" and (j.get("started_at") or j.get("created_at"))
+                ]
+                if active_ages:
+                    max_job_h = max(active_ages)
+                    if max_job_h <= STUCK_RUN_H:
+                        log(f"OK {wf_file} run {r['id']} in_progress {age_h:.1f} h (active job max {max_job_h:.1f} h ≤ {STUCK_RUN_H} h)")
+                        continue
+                    stuck_age_h = max_job_h
+            force = status == "in_progress" and (
+                stuck_age_h > limit + 2.5 or age_h > STUCK_MATRIX_RUN_H + 2.5
+            )  # normal cancel didn't help last time
+            log(f"STUCK {wf_file} run {r['id']} {status} {age_h:.1f} h (job {stuck_age_h:.1f} h) → {'force-cancel' if force else 'cancel'}")
             if not DRY:
                 try:
                     gh("POST", f"/repos/{REPO}/actions/runs/{r['id']}/{'force-cancel' if force else 'cancel'}", ok_codes=(202, 409))
