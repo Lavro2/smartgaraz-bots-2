@@ -51,7 +51,7 @@ jobs:
           SZ_N: ${{ vars.SG_SZEKOP_SHARDS || '16' }}
           # zákazníci majú prednosť: cez deň (07–23 SK) 1 shard naraz, v noci 4
           PAR_DAY: ${{ vars.SG_MATRIX_PAR_DAY || '1' }}
-          PAR_NIGHT: ${{ vars.SG_MATRIX_PAR_NIGHT || '4' }}
+          PAR_NIGHT: ${{ vars.SG_MATRIX_PAR_NIGHT || '1' }}
           # režim údržby obchodu (zákazníci vidia 503) → všetky shardy naraz
           PAR_MAINT: ${{ vars.SG_MATRIX_PAR_MAINT || '20' }}
           WC_URL: ${{ secrets.WC_URL }}
