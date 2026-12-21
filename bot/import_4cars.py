@@ -51,6 +51,7 @@ if _BOT_DIR not in sys.path:
 
 import pricing  # noqa: E402
 import shop_guard  # noqa: E402
+import indexnow_ping  # noqa: E402
 import taxonomy  # noqa: E402
 from suppliers.hq_credentials import supplier_login  # noqa: E402
 
@@ -700,10 +701,22 @@ class SmartGarazWC:
                 "meta_data": payload["meta_data"],
                 "categories": payload["categories"],
             }
-            self._req("PUT", f"products/{pid}", json=upd)
+            res = self._req("PUT", f"products/{pid}", json=upd)
+            self._remember_indexnow(res)
             return pid, "updated"
         created = self._req("POST", "products", json=payload)
+        self._remember_indexnow(created)
         return int(created["id"]), "created"
+
+    def _remember_indexnow(self, row: Any) -> None:
+        try:
+            u = indexnow_ping.url_from_wc_row(row)
+            if u:
+                if not hasattr(self, "indexnow_urls"):
+                    self.indexnow_urls = []
+                self.indexnow_urls.append(u)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def build_crawl_categories(
@@ -867,8 +880,13 @@ def run_import(args: argparse.Namespace) -> Dict[str, Any]:
     if not args.dry_run:
         save_state_atomic(args.state, state)
 
+    indexnow_sent = 0
+    if not args.dry_run and wc is not None:
+        indexnow_sent = indexnow_ping.submit(getattr(wc, "indexnow_urls", []))
+
     summary = {
         "supplier": SUPPLIER_KEY,
+        "indexnow_sent": indexnow_sent,
         "mode": args.mode,
         "dry_run": bool(args.dry_run),
         "preorder_until": args.preorder_until,
