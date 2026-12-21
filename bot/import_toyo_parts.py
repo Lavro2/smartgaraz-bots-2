@@ -1,4 +1,661 @@
-[... earlier output omitted: 658 lines, 26210 characters dropped from the start ...]
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+===============================================================================
+Importný bot pre toyo-parts.pl → SMARTgaráž.sk (WooCommerce)
+===============================================================================
+
+Zdroj:
+  - https://toyo-parts.pl/wp-json/wc/store/v1/products?per_page=100
+  - Bez TecDocu (vlastné dáta a fotky z toyo-parts.pl).
+
+Pravidlá (Samuel Lavrinčík):
+  1. Ceny na toyo-parts.pl sú v PLN s DPH (Lavro s.r.o. nie je platca DPH,
+     nepridáva sa žiadna ďalšia DPH):
+       eur_nc = pln_with_vat / ecb_pln_eur_rate
+       predajná = (eur_nc + 0,60) × 2,00  (100 % marža), nahor na ,90
+     Kurz PLN/EUR sa sťahuje z ECB eurofxref-daily.xml (fallback 4,25).
+  2. Dodanie: 7–14 dní (Sklad v EÚ, _sg_avail="eu", _delivery_text="7–14 dní").
+  3. Stav produktu sa deteguje z atribútu „Stan“, názvu a popisu:
+       - Nový diel („Nowy“) → BEZ upozornenia pre použité diely
+       - Použitý diel („Używany“) → s presnou právnou formulkou pre použitý diel
+       - Repasovaný diel („Regenerowany“) → označený ako Repasovaný diel
+  4. Kategorizácia vždy do slovenskej taxonómie SMARTgaráž (bot/taxonomy.py),
+     nikdy surové poľské kategórie ani Uncategorized.
+  5. Dva režimy:
+       --mode import      dávkový import skladových produktov s atomickým stavom
+       --mode sync-stock  rýchla synchronizácia skladu (predané → outofstock)
+     + --dry-run (bez zápisu do WooCommerce).
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import logging
+import os
+import re
+import sys
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import requests
+
+# Umožni priame spustenie python bot/import_toyo_parts.py aj import z balíka bot
+_BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BOT_DIR not in sys.path:
+    sys.path.insert(0, _BOT_DIR)
+
+import pricing  # noqa: E402
+import shop_guard  # noqa: E402
+import indexnow_ping  # noqa: E402
+import pl_sk_translate  # noqa: E402
+import taxonomy  # noqa: E402
+
+LOG = logging.getLogger("import_toyo_parts")
+
+TOYO_STORE_API = "https://toyo-parts.pl/wp-json/wc/store/v1/products"
+ECB_DAILY_XML_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+DEFAULT_PLN_EUR_RATE = 4.25
+DELIVERY_TEXT_SK = "7–14 dní"
+DELIVERY_DAYS_VAL = "7-14"
+SUPPLIER_KEY = "toyo-parts"
+DEFAULT_STATE_PATH = os.path.join(_BOT_DIR, "data", "toyo_parts_state.json")
+
+# Presná právna formulka od Samuela — vkladať VÝLUČNE k POUŽITÝM dielom (NIKDY k novým!)
+USED_PART_LEGAL_NOTICE = (
+    "Upozornenie — použitý diel: Ide o originálny použitý autodiel z demontáže vozidla. "
+    "Stav a prípadné známky používania zodpovedajú fotografiám a popisu pri produkte. "
+    "Predávajúci neposkytuje zmluvnú záruku a nezodpovedá za bežné opotrebenie ani za vady, "
+    "ktoré mal diel v čase predaja a na ktoré bol kupujúci upozornený. Pri nákupe na firmu (IČO) "
+    "sa diel predáva bez záruky (v stave „ako stojí a leží“). Pri nákupe spotrebiteľom je zákonná "
+    "doba zodpovednosti za vady použitých vecí v súlade s § 619 Občianskeho zákonníka skrátená "
+    "na 12 mesiacov; montáž odporúčame vykonať v odbornom servise."
+)
+
+USER_AGENT = "SmartGarazBot/1.0 (+https://smartgaraz.sk)"
+
+
+# ---------------------------------------------------------------------------
+# Pomocné textové funkcie
+# ---------------------------------------------------------------------------
+def _fold(text: str) -> str:
+    """Odstráni diakritiku a znormalizuje na malé písmená."""
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = s.replace("ł", "l").replace("Ł", "l")
+    return re.sub(r"\s+", " ", s.lower()).strip()
+
+
+def _strip_html(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", raw_html, flags=re.IGNORECASE)
+    text = re.sub(r"</(p|div|li|h[1-6]|tr)>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = text.replace("\xa0", " ")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _attr_map(product: Dict[str, Any]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for attr in product.get("attributes") or []:
+        if not isinstance(attr, dict):
+            continue
+        name = str(attr.get("name") or "").strip()
+        if not name:
+            continue
+        terms = [
+            html.unescape(str(t.get("name") or "")).strip()
+            for t in (attr.get("terms") or [])
+            if isinstance(t, dict) and str(t.get("name") or "").strip()
+        ]
+        if terms:
+            out[_fold(name)] = terms
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Kurz ECB PLN / EUR
+# ---------------------------------------------------------------------------
+def fetch_ecb_pln_eur_rate(
+    session: Optional[requests.Session] = None,
+    timeout: float = 15.0,
+    fallback: float = DEFAULT_PLN_EUR_RATE,
+) -> Tuple[float, str]:
+    """Načíta aktuálny referenčný kurz PLN/EUR z ECB eurofxref-daily.xml.
+
+    Vráti (rate, source), napr. (4.4383, 'ecb:2026-12-18') alebo (4.25, 'fallback').
+    """
+    env_override = os.getenv("TOYO_PLN_EUR_RATE", "").strip()
+    if env_override:
+        try:
+            val = float(env_override.replace(",", "."))
+            if 3.0 <= val <= 6.0:
+                return val, "env"
+        except ValueError:
+            LOG.warning("Neplatná hodnota TOYO_PLN_EUR_RATE=%r, ignorujem.", env_override)
+
+    sess = session or requests.Session()
+    try:
+        resp = sess.get(
+            ECB_DAILY_XML_URL,
+            headers={"User-Agent": USER_AGENT},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+        rate_date = ""
+        for node in root.iter():
+            tag = node.tag.rsplit("}", 1)[-1]
+            if tag == "Cube":
+                if node.attrib.get("time"):
+                    rate_date = node.attrib["time"]
+                if node.attrib.get("currency", "").upper() == "PLN":
+                    raw_rate = node.attrib.get("rate", "")
+                    val = float(raw_rate)
+                    if 3.0 <= val <= 6.0:
+                        src = f"ecb:{rate_date}" if rate_date else "ecb"
+                        return val, src
+    except Exception as exc:
+        LOG.warning("ECB kurz PLN/EUR sa nepodarilo načítať (%s) — používam fallback %.4f", exc, fallback)
+    return float(fallback), "fallback"
+
+
+def parse_store_price_pln(product: Dict[str, Any]) -> Optional[float]:
+    """Vytiahne cenu v PLN s DPH zo Store API objektu prices."""
+    prices = product.get("prices")
+    if not isinstance(prices, dict):
+        return None
+    raw = prices.get("price") or prices.get("regular_price")
+    if raw in (None, ""):
+        return None
+    try:
+        minor = int(prices.get("currency_minor_unit", 2))
+        val = float(raw) / (10 ** minor)
+        return round(val, 2) if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def compute_toyo_pricing(
+    pln_with_vat: float,
+    pln_eur_rate: float,
+    *,
+    condition: str = "used",
+) -> Tuple[float, pricing.PricingResult]:
+    """Prepočíta PLN s DPH → EUR nákup s DPH a EUR predajnú cenu.
+
+    Vzorec:
+      eur_nc = pln_with_vat / pln_eur_rate
+      nové diely (condition == "new"): (eur_nc + 0,60) × 1,50 (+50 %), nahor na ,90
+      použité / repasované diely:      (eur_nc + 0,60) × 2,00 (+100 %), nahor na ,90
+    """
+    if pln_with_vat <= 0 or pln_eur_rate <= 0:
+        raise ValueError(f"Neplatná cena/kurz: pln={pln_with_vat}, rate={pln_eur_rate}")
+    eur_nc = float(pln_with_vat) / float(pln_eur_rate)
+    res = pricing.calculate_retail(eur_nc, supplier=SUPPLIER_KEY, condition=condition)
+    return round(eur_nc, 2), res
+
+
+# ---------------------------------------------------------------------------
+# Detekcia stavu produktu: Nový / Použitý / Repasovaný
+# ---------------------------------------------------------------------------
+def detect_condition(product: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Zistí skutočný stav produktu z atribútu „Stan“, názvu a popisu.
+
+    Vráti trojicu (code, sk_label, source):
+      - ('new', 'Nový diel', ...)
+      - ('used', 'Použitý diel', ...)
+      - ('refurbished', 'Repasovaný diel', ...)
+    """
+    attrs = _attr_map(product)
+    stan_vals = attrs.get("stan") or []
+    stan_blob = _fold(" ".join(stan_vals))
+    if stan_blob:
+        if any(k in stan_blob for k in ("regenerowan", "odnowion", "refurbished")):
+            return "refurbished", "Repasovaný diel", "attr:Stan"
+        if any(k in stan_blob for k in ("nowy", "nowa", "nowe", "fabrycznie", "new")):
+            return "new", "Nový diel", "attr:Stan"
+        if any(k in stan_blob for k in ("uzywan", "demontaz", "used")):
+            return "used", "Použitý diel", "attr:Stan"
+
+    title_folded = _fold(html.unescape(str(product.get("name") or "")))
+    desc_folded = _fold(_strip_html(str(product.get("description") or "")))
+    short_folded = _fold(_strip_html(str(product.get("short_description") or "")))
+    combined = f"{title_folded} {short_folded} {desc_folded}"
+
+    # Najprv explicitné regenerované
+    if re.search(r"\b(regenerowan[yae]|po\s+regeneracji|repasovan[yae])\b", combined):
+        return "refurbished", "Repasovaný diel", "text"
+
+    # Explicitný NOVÝ diel (vyhneme sa falošným zhodám ako „nowy model / typ / rok“)
+    new_patterns = (
+        r"\bfabrycznie\s+now[yae]\b",
+        r"\bstan\s*[:\-]?\s*now[yae]\b",
+        r"\bnow[yae]\s+(?:oryginal|czesc|diel|produkt|komplet)\b",
+        r"\boryginal\w*\s+now[yae]\b",
+        r"\bnowy\s+nieuzywany\b",
+        r"\bbrand\s+new\b",
+    )
+    if any(re.search(pat, combined) for pat in new_patterns):
+        return "new", "Nový diel", "text"
+    # Samostatné „nowy/nowa/nowe“ v názve (nie „nowy model/typ/rok“)
+    if re.search(r"\bnow[yae]\b(?!\s+(?:model|typ|rok|generacj|lift|wz[oó]r))", title_folded):
+        return "new", "Nový diel", "title"
+
+    # Explicitný POUŽITÝ diel
+    if re.search(r"\b(uzywan[yae]|z\s+demontazu|stan\s+jak\s+na\s+zdjeciach|uzywka|pouzit[yae])\b", combined):
+        return "used", "Použitý diel", "text"
+
+    # Konzervatívny fallback pre toyo-parts.pl (prevažne demontáž Toyota/Lexus)
+    return "used", "Použitý diel", "default"
+
+
+# ---------------------------------------------------------------------------
+# Extrakcia OEM čísla a čistenie Allegro vaty
+# ---------------------------------------------------------------------------
+_INTERNAL_SKU_RE = re.compile(r"^OYT\d+[A-Z0-9]*$", re.IGNORECASE)
+_OEM_TOKEN_RE = re.compile(r"\b[A-Z0-9]{2,6}(?:[-][A-Z0-9]{2,6}){1,3}\b|\b\d{5}[A-Z0-9]{4,8}\b")
+
+
+def _clean_oem_token(tok: str) -> str:
+    t = re.sub(r"[^A-Za-z0-9\-/]", "", (tok or "").strip()).upper()
+    t = t.strip("-/")
+    if len(t) < 5 or len(t) > 28:
+        return ""
+    if not any(ch.isdigit() for ch in t):
+        return ""
+    return t
+
+
+def extract_oem_numbers(product: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """Vytiahne primárne OEM číslo a zoznam všetkých OEM kódov z atribútov a popisu.
+
+    Ignoruje interné skladové kódy OYT... ako primárne OEM (tie ostávajú v _sg_supplier_art_no).
+    """
+    attrs = _attr_map(product)
+    candidates: List[str] = []
+
+    def add_candidate(raw_val: str) -> None:
+        for part in re.split(r"[,;/\s]+", str(raw_val or "")):
+            tok = _clean_oem_token(part)
+            if not tok or _INTERNAL_SKU_RE.match(tok):
+                continue
+            if tok not in candidates:
+                candidates.append(tok)
+
+    # 1. Atribút „Numer katalogowy oryginału“ (najspoľahlivejší zdroj OE čísla)
+    for k in ("numer katalogowy oryginalu", "numery katalogowe zamiennikow", "numer oe", "oem"):
+        for val in attrs.get(k) or []:
+            add_candidate(val)
+
+    # 2. Atribút „Numer katalogowy części“ (ak to nie je interný OYT kód)
+    for val in attrs.get("numer katalogowy czesci") or []:
+        add_candidate(val)
+
+    # 3. Popis produktu: hľadáme „NUMER CZĘŚCI: ...“, „NUMER OE: ...“, „NR CZĘŚCI: ...“
+    plain_desc = _strip_html(str(product.get("description") or ""))
+    for m in re.finditer(
+        r"(?:NUMER\s+(?:CZ[EĘ][SŚ]CI|OE|KATALOGOWY|ORYGINA[ŁL]U)|NR\s+(?:CZ[EĘ][SŚ]CI|OE|KATALOGOWY)|OEM)\s*[:\-]?\s*([^\n]{3,80})",
+        plain_desc,
+        flags=re.IGNORECASE,
+    ):
+        line_val = m.group(1).strip()
+        if re.match(r"^(KOLOR|ROK|STAN|ELEMENT|DO|UWAGA)\b", line_val, flags=re.IGNORECASE):
+            continue
+        add_candidate(line_val)
+
+    # 4. Názov produktu (niekedy obsahuje priamo Toyota OEM kód ako 87130-42491)
+    title_plain = html.unescape(str(product.get("name") or ""))
+    for m in _OEM_TOKEN_RE.finditer(title_plain):
+        tok = _clean_oem_token(m.group(0))
+        if tok and not _INTERNAL_SKU_RE.match(tok) and not re.fullmatch(r"(19|20)\d{2}", tok):
+            if tok not in candidates:
+                candidates.append(tok)
+
+    primary = candidates[0] if candidates else ""
+    return primary, candidates
+
+
+_ALLEGRO_NOISE_PATTERNS = (
+    re.compile(r"^\s*witam[!.\s]*$", re.IGNORECASE),
+    re.compile(r"dzi[sś]\s+w\s+naszej\s+ofercie", re.IGNORECASE),
+    re.compile(r"do\s+sprzedania\s*:?", re.IGNORECASE),
+    re.compile(r"zapraszamy\s+na\s+(?:nasze\s+)?pozosta[łl]e\s+aukcje", re.IGNORECASE),
+    re.compile(r"element\s+w\s+stanie\s+jak\s+na\s+zdj[eę]ciach", re.IGNORECASE),
+    re.compile(r"stan\s+jak\s+na\s+zdj[eę]ciach", re.IGNORECASE),
+    re.compile(r"prosimy\s+o\s+dok[łl]adne\s+sprawdzenie", re.IGNORECASE),
+    re.compile(r"w\s+razie\s+pyta[nń]\s+prosimy\s+o\s+kontakt", re.IGNORECASE),
+    re.compile(r"toyo[\-\s]?parts\.pl", re.IGNORECASE),
+    re.compile(r"allegro", re.IGNORECASE),
+)
+
+
+def extract_description_facts(raw_html: str) -> Dict[str, str]:
+    """Vyčistí Allegro vatu a vytiahne štruktúrované fakty (vozidlo, rok, farba, poznámky)."""
+    plain = _strip_html(raw_html)
+    facts: Dict[str, str] = {}
+
+    m_year = re.search(
+        r"ROK\s+PRODUKCJI\s*[:\-]?\s*((?:19|20)\d{2}(?:\s*[-–/]\s*(?:19|20)\d{2})?)",
+        plain,
+        flags=re.IGNORECASE,
+    )
+    if m_year:
+        facts["year"] = m_year.group(1).strip()
+
+    m_color = re.search(r"KOLOR\s+NADWOZIA\s*[:\-]?\s*([^\n]{2,60})", plain, flags=re.IGNORECASE)
+    if m_color:
+        facts["color_pl"] = re.sub(r"\s+", " ", m_color.group(1)).strip()
+
+    lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+    for idx, ln in enumerate(lines):
+        if ln.upper() == "DO" and idx + 1 < len(lines):
+            veh = lines[idx + 1].strip("•*- ")
+            if veh and not re.match(r"^(ROK|ELEMENT|NUMER|KOLOR)\b", veh, flags=re.IGNORECASE):
+                words = veh.split()
+                dedup: List[str] = []
+                seen_w = set()
+                for w in words:
+                    wl = w.lower()
+                    if wl not in seen_w:
+                        dedup.append(w)
+                        seen_w.add(wl)
+                facts["vehicle"] = " ".join(dedup)
+            break
+
+    cleaned_lines: List[str] = []
+    for ln in lines:
+        if any(pat.search(ln) for pat in _ALLEGRO_NOISE_PATTERNS):
+            continue
+        if re.search(r"(@|\+48|\btel\.?\s*\d{3})", ln, flags=re.IGNORECASE):
+            continue
+        cleaned_lines.append(ln)
+    facts["cleaned_text"] = "\n".join(cleaned_lines)
+    return facts
+
+
+# ---------------------------------------------------------------------------
+# Preklad PL → SK (autodielový slovník)
+# ---------------------------------------------------------------------------
+PL_TO_SK_PHRASES: List[Tuple[str, str]] = [
+    ("lampka oświetlenia tablicy rejestracyjnej", "lampička osvetlenia ŠPZ"),
+    ("lampka oswietlenia tablicy rejestracyjnej", "lampička osvetlenia ŠPZ"),
+    ("oświetlenie tablicy rejestracyjnej", "osvetlenie ŠPZ"),
+    ("oswietlenie tablicy rejestracyjnej", "osvetlenie ŠPZ"),
+    ("krzyżak przegub łącznik kolumny kierowniczej", "kĺb / spojka stĺpika riadenia"),
+    ("krzyzak przegub lacznik kolumny kierowniczej", "kĺb / spojka stĺpika riadenia"),
+    ("łącznik kolumny kierowniczej", "spojka stĺpika riadenia"),
+    ("lacznik kolumny kierowniczej", "spojka stĺpika riadenia"),
+    ("kolumna kierownicza", "stĺpik riadenia"),
+    ("przekładnia kierownicza maglownica", "hrebeňové riadenie (prevodka riadenia)"),
+    ("przekladnia kierownicza maglownica", "hrebeňové riadenie (prevodka riadenia)"),
+    ("przekładnia kierownicza", "prevodka riadenia"),
+    ("przekladnia kierownicza", "prevodka riadenia"),
+    ("nagrzewnica powietrza climatronic wentylator", "kúrenie / ventilátor Climatronic"),
+    ("nagrzewnica powietrza", "kúrenie"),
+    ("poduszka powietrzna airbag fotela fotelowa kierowcy lewa", "bočný airbag sedadla vodiča (ľavý)"),
+    ("poduszka powietrzna airbag fotela fotelowa pasażera prawa", "bočný airbag sedadla spolujazdca (pravý)"),
+    ("poduszka powietrzna airbag", "airbag"),
+    ("poduszka powietrzna", "airbag"),
+    ("kurtyna powietrzna", "hlavový airbag (záclona)"),
+    ("czujnik położenia wałka rozrządu", "snímač polohy vačkového hriadeľa"),
+    ("czujnik położenia wału korbowego", "snímač polohy kľukového hriadeľa"),
+    ("czujnik spalania stukowego", "snímač klepania motora"),
+    ("czujnik ciśnienia w kolektorze", "snímač tlaku v saní (MAP)"),
+    ("czujnik ciśnienia spalin", "snímač tlaku výfukových plynov"),
+    ("czujnik ciśnienia oleju", "snímač tlaku oleja"),
+    ("czujnik temperatury płynu", "snímač teploty chladiacej kvapaliny"),
+    ("czujnik temperatury zewnętrznej", "snímač vonkajšej teploty"),
+    ("czujnik parkowania", "parkovací senzor"),
+    ("czujnik uderzenia", "nárazový senzor"),
+    ("czujnik pasa ruchu", "senzor udržiavania v pruhu"),
+    ("czujnik deszczu", "dažďový senzor"),
+    ("czujnik kąta skrętu", "snímač uhla natočenia volantu"),
+    ("czujnik abs", "ABS senzor"),
+    ("cewka zapłonowa", "zapaľovacia cievka"),
+    ("cewki zapłonowe", "zapaľovacie cievky"),
+    ("chłodnica wody", "chladič vody"),
+    ("chłodnica oleju", "chladič oleja"),
+    ("chłodnica spalin", "chladič výfukových plynov (EGR)"),
+    ("chłodnica klimatyzacji", "kondenzátor klimatizácie"),
+    ("wentylator chłodnicy", "ventilátor chladiča"),
+    ("zbiorniczek wyrównawczy", "expanzná nádobka"),
+    ("pompa wody", "vodná pumpa"),
+    ("pompa paliwa", "palivové čerpadlo"),
+    ("pompa wspomagania", "čerpadlo posilňovača riadenia"),
+    ("pompa hamulcowa", "hlavný brzdový valec"),
+    ("pompa abs", "ABS jednotka / čerpadlo"),
+    ("zacisk hamulcowy", "brzdový strmeň"),
+    ("tarcza hamulcowa", "brzdový kotúč"),
+    ("klocki hamulcowe", "brzdové doštičky"),
+    ("dźwignia hamulca ręcznego", "páka ručnej brzdy"),
+    ("belka zawieszenia", "nápravnica"),
+    ("belka przednia", "predná nápravnica / výstuha"),
+    ("belka tylna", "zadná náprava / výstuha"),
+    ("drążek stabilizatora", "tyč stabilizátora"),
+    ("łącznik stabilizatora", "tyčka stabilizátora"),
+    ("drążek kierowniczy", "riadiaca tyč"),
+    ("końcówka drążka", "čap riadenia"),
+    ("wahacz dolny", "spodné rameno nápravy"),
+    ("wahacz górny", "horné rameno nápravy"),
+    ("piasta koła", "náboj kolesa"),
+    ("łożysko koła", "ložisko kolesa"),
+    ("zwrotnica koła", "tehlica kolesa"),
+    ("półoś napędowa", "poloos"),
+    ("skrzynia biegów", "prevodovka"),
+    ("docisk sprzęgła", "prítlačný tanier spojky"),
+    ("koło zamachowe", "zotrvačník"),
+    ("koło dwumasowe", "dvojhmotný zotrvačník"),
+    ("kolektor ssący", "sacie potrubie"),
+    ("kolektor wydechowy", "výfukové potrubie"),
+    ("przepustnica", "škrtiaca klapka"),
+    ("zawór egr", "EGR ventil"),
+    ("turbosprężarka", "turbodúchadlo"),
+    ("filtr cząstek stałych", "DPF filter"),
+    ("sonda lambda", "lambda sonda"),
+    ("tłumik końcowy", "koncový tlmič výfuku"),
+    ("sterownik silnika", "riadiaca jednotka motora (ECU)"),
+    ("komputer silnika", "riadiaca jednotka motora (ECU)"),
+    ("moduł komfortu", "komfortná riadiaca jednotka"),
+    ("skrzynka bezpieczników", "poistková skrinka"),
+    ("wiązka elektryczna", "elektrický zväzok"),
+    ("stacyjka", "spínacia skrinka"),
+    ("zamek drzwi", "zámok dverí"),
+    ("klamka zewnętrzna", "vonkajšia kľučka"),
+    ("klamka wewnętrzna", "vnútorná kľučka"),
+    ("podnośnik szyby", "sťahovač okna"),
+    ("silniczek szyby", "motorček sťahovania okna"),
+    ("lusterko zewnętrzne", "vonkajšie spätné zrkadlo"),
+    ("lusterko wewnętrzne", "vnútorné spätné zrkadlo"),
+    ("lusterko wsteczne", "spätné zrkadlo"),
+    ("reflektor przedni", "predný svetlomet"),
+    ("lampa przednia", "predný svetlomet"),
+    ("lampa tylna", "zadné svetlo"),
+    ("światło stop", "brzdové svetlo"),
+    ("halogeny przeciwmgielne", "hmlové svetlá"),
+    ("atrapa chłodnicy", "mriežka chladiča"),
+    ("zderzak przedni", "predný nárazník"),
+    ("zderzak tylny", "zadný nárazník"),
+    ("błotnik przedni", "predný blatník"),
+    ("błotnik tylny", "zadný blatník"),
+    ("maska silnika", "predná kapota"),
+    ("klapa bagażnika", "piate dvere / veko kufra"),
+    ("deska rozdzielcza", "palubná doska"),
+    ("konsola środkowa", "stredová konzola"),
+    ("boczek drzwi", "tapacír dverí"),
+    ("boczek bagażnika", "obloženie batožinového priestoru"),
+    ("pas bezpieczeństwa", "bezpečnostný pás"),
+    ("siłownik klapy", "plynová vzpera kufra"),
+    ("ramię wycieraczki", "ramienko stierača"),
+    ("mechanizm wycieraczek", "mechanizmus stieračov"),
+    ("silniczek wycieraczek", "motorček stieračov"),
+    ("wygłuszenie maski", "odhlučnenie kapoty"),
+    ("osłona silnika", "kryt motora"),
+    ("nadkole przednie", "predný podblatník"),
+    ("nadkole tylne", "zadný podblatník"),
+    ("szyba przednia", "čelné sklo"),
+    ("szyba tylna", "zadné sklo"),
+    ("szyba boczna", "bočné sklo"),
+    ("blok silnika", "blok motora"),
+    ("głowica silnika", "hlava valcov"),
+    ("miska olejowa", "olejová vaňa"),
+    ("poduszka silnika", "silentblok / uloženie motora"),
+    ("poduszka skrzyni", "uloženie prevodovky"),
+    ("listwa wtryskowa", "vstrekovacia lišta"),
+    ("wtryskiwacz", "vstrekovač"),
+    ("rozrusznik", "štartér"),
+    ("alternator", "alternátor"),
+    ("sprężarka klimatyzacji", "kompresor klimatizácie"),
+    ("kompresor klimatyzacji", "kompresor klimatizácie"),
+    ("przewód klimatyzacji", "hadica / trubka klimatizácie"),
+    ("bagnet oleju", "mierka oleja"),
+    ("korek wlewu", "viečko plnenia"),
+    ("akumulator", "autobatéria"),
+]
+
+PL_TO_SK_WORDS: Dict[str, str] = {
+    "hybryda": "Hybrid",
+    "kompletna": "kompletná",
+    "kompletny": "kompletný",
+    "kompletne": "kompletné",
+    "komplet": "komplet",
+    "lewa": "ľavá",
+    "lewy": "ľavý",
+    "lewe": "ľavé",
+    "prawa": "pravá",
+    "prawy": "pravý",
+    "prawe": "pravé",
+    "przód": "predný",
+    "przod": "predný",
+    "przedni": "predný",
+    "przednia": "predná",
+    "przednie": "predné",
+    "tył": "zadný",
+    "tyl": "zadný",
+    "tylny": "zadný",
+    "tylna": "zadná",
+    "tylne": "zadné",
+    "górny": "horný",
+    "gorny": "horný",
+    "górna": "horná",
+    "gorna": "horná",
+    "dolny": "spodný",
+    "dolna": "spodná",
+    "środkowy": "stredný",
+    "srodkowy": "stredný",
+    "kierowcy": "vodiča",
+    "pasażera": "spolujazdca",
+    "pasazera": "spolujazdca",
+    "fotela": "sedadla",
+    "fotelowa": "sedadlová",
+    "drzwi": "dvere",
+    "błotnik": "blatník",
+    "blotnik": "blatník",
+    "zderzak": "nárazník",
+    "maska": "kapota",
+    "klapa": "veko kufra",
+    "dach": "strecha",
+    "szyba": "sklo",
+    "lusterko": "zrkadlo",
+    "lampa": "svetlo",
+    "lampka": "lampička",
+    "reflektor": "svetlomet",
+    "kierunkowskaz": "smerovka",
+    "zamek": "zámok",
+    "klamka": "kľučka",
+    "podnośnik": "sťahovač",
+    "podnosnik": "sťahovač",
+    "siłownik": "vzpera",
+    "silownik": "vzpera",
+    "amortyzator": "tlmič",
+    "sprężyna": "pružina",
+    "sprezyna": "pružina",
+    "wahacz": "rameno nápravy",
+    "zwrotnica": "tehlica",
+    "piasta": "náboj",
+    "łożysko": "ložisko",
+    "lozysko": "ložisko",
+    "półoś": "poloos",
+    "polos": "poloos",
+    "przegub": "kĺb",
+    "krzyżak": "kĺb",
+    "krzyzak": "kĺb",
+    "łącznik": "spojka",
+    "lacznik": "spojka",
+    "maglownica": "hrebeňové riadenie",
+    "nagrzewnica": "kúrenie",
+    "dmuchawa": "ventilátor kúrenia",
+    "wentylator": "ventilátor",
+    "chłodnica": "chladič",
+    "chlodnica": "chladič",
+    "termostat": "termostat",
+    "wąż": "hadica",
+    "waz": "hadica",
+    "przewód": "hadica",
+    "przewod": "hadica",
+    "czujnik": "senzor",
+    "sterownik": "riadiaca jednotka",
+    "moduł": "modul",
+    "modul": "modul",
+    "przekaźnik": "relé",
+    "przekaznik": "relé",
+    "bezpiecznik": "poistka",
+    "wiązka": "zväzok",
+    "wiazka": "zväzok",
+    "przełącznik": "prepínač",
+    "przelacznik": "prepínač",
+    "panel": "panel",
+    "wyświetlacz": "displej",
+    "wyswietlacz": "displej",
+    "licznik": "prístrojový panel",
+    "zegary": "prístrojový panel",
+    "kierownica": "volant",
+    "fotel": "sedadlo",
+    "kanapa": "zadná lavica",
+    "podłokietnik": "lakťová opierka",
+    "podlokietnik": "lakťová opierka",
+    "schowek": "odkladacia schránka",
+    "dywanik": "koberček",
+    "roleta": "roleta",
+    "półka": "plato",
+    "polka": "plato",
+    "felga": "disk kolesa",
+    "koło": "koleso",
+    "kolo": "koleso",
+    "emblemat": "znak",
+    "znaczek": "znak",
+    "atrapa": "mriežka",
+    "kratka": "mriežka",
+    "zaślepka": "záslepka",
+    "zaslepka": "záslepka",
+    "osłona": "kryt",
+    "oslona": "kryt",
+    "uchwyt": "držiak",
+    "wspornik": "držiak",
+    "mocowanie": "držiak",
+    "belka": "výstuha",
+    "absorber": "absorbér nárazu",
+    "nadkole": "podblatník",
+    "antena": "anténa",
+    "głośnik": "reproduktor",
+    "glosnik": "reproduktor",
+    "radio": "autorádio",
+    "kamera": "kamera",
+    "silnik": "motor",
+    "silniczek": "motorček",
+    "pompa": "čerpadlo",
+    "zbiornik": "nádrž",
+    "zbiorniczek": "nádržka",
+    "bagnet": "mierka oleja",
     "wygłuszenie": "odhlučnenie",
     "wygluszenie": "odhlučnenie",
     "nowy": "nový",
