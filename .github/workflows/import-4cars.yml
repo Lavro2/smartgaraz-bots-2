@@ -1,0 +1,87 @@
+name: Import 4CARS (b2b.4cars.sk)
+run-name: "Import 4CARS (${{ inputs.mode }}, limit=${{ inputs.limit }}, dry=${{ inputs.dry_run }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "import (nové produkty) | sync-stock (sklad a ceny)"
+        required: true
+        type: choice
+        options:
+          - import
+          - sync-stock
+        default: import
+      limit:
+        description: "Max produktov v jednom behu (0 = všetko)"
+        required: false
+        default: "10"
+      status:
+        description: "Stav produktov vo WooCommerce (draft | publish)"
+        required: false
+        type: choice
+        options:
+          - draft
+          - publish
+        default: draft
+      dry_run:
+        description: "Dry run bez zápisu do WooCommerce"
+        required: false
+        type: boolean
+        default: true
+      preorder_until:
+        description: "Odosielanie od dátumu (YYYY-MM-DD); nechaj prázdne pre bežné dodanie 2–3 dni"
+        required: false
+        default: "2027-01-12"
+      category_id:
+        description: "Voliteľné ID 4CARS kategórie (napr. 288 = Detailing)"
+        required: false
+        default: ""
+
+concurrency:
+  group: import-4cars
+  cancel-in-progress: false
+
+env:
+  SG_PUBLIC_LOGS: "1"
+  PYTHONPATH: ${{ github.workspace }}/bot/public_ci
+
+jobs:
+  import-4cars:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: bot/requirements.txt
+      - name: Install deps
+        run: pip install -r bot/requirements.txt
+      - name: Restore 4CARS state
+        uses: actions/cache@v4
+        with:
+          path: bot/data/4cars_state.json
+          key: 4cars-state-${{ github.run_id }}
+          restore-keys: |
+            4cars-state-
+      - name: Run 4CARS import bot
+        env:
+          WC_URL: ${{ secrets.WC_URL }}
+          WC_CONSUMER_KEY: ${{ secrets.WC_CONSUMER_KEY }}
+          WC_CONSUMER_SECRET: ${{ secrets.WC_CONSUMER_SECRET }}
+          HQ_SYNC_TOKEN: ${{ secrets.HQ_SYNC_TOKEN }}
+          FOURCARS_EMAIL: ${{ secrets.FOURCARS_EMAIL }}
+          FOURCARS_USER: ${{ secrets.FOURCARS_USER }}
+          FOURCARS_PASSWORD: ${{ secrets.FOURCARS_PASSWORD }}
+          FOURCARS_PREORDER_UNTIL: ${{ inputs.preorder_until }}
+        run: |
+          ARGS="--mode ${{ inputs.mode }} --limit ${{ inputs.limit }} --status ${{ inputs.status }}"
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          if [ -n "${{ inputs.category_id }}" ]; then
+            ARGS="$ARGS --category-id ${{ inputs.category_id }}"
+          fi
+          python bot/import_4cars.py $ARGS

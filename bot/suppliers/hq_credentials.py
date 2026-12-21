@@ -21,6 +21,7 @@ ENV_NAMES = {
     "lkq": ("LKQ_USER", "LKQ_PASSWORD"),
     "szekop": ("SZEKOP_USER", "SZEKOP_PASSWORD"),
     "wurth": ("WURTH_USER", "WURTH_PASSWORD"),
+    "4cars": ("FOURCARS_USER", "FOURCARS_PASSWORD"),
 }
 
 def _get(path: str, params: dict) -> dict | None:
