@@ -9,6 +9,7 @@ Rieši OBA dôvody, na ktorých stoja koncepty v promote_drafts.py:
 Bezpečnostné pravidlá:
   - Načíta reálny strom kategórií priamo z WooCommerce API (nikdy nevymýšľa ID).
   - Každé navrhnuté zaradenie overí rovnakou QA logikou ako promote_drafts.py.
+  - Má sanity guardrail proti známym falošným zhodám taxonomy (napr. stierač s adaptérom ≠ Servisné adaptéry & Kity).
   - Pred/pri zápise ukladá JSON zálohu (before -> after) bez cien a dodávateľských URL.
   - Šetrný zápis po dávkach (default 20 ks / batch + 1.0 s pauza) s retry/backoff.
   - Nemení stav (ostáva draft), ceny ani fotky; vyčistí len kategóriový _sg_hold_reason.
@@ -102,22 +103,94 @@ def _clean_cat_name(name: str) -> str:
     return html.unescape(str(name or "")).replace("&amp;", "&").strip()
 
 
+def is_sane_assignment(name: str, target_path: List[str]) -> bool:
+    """Guardrail proti známym falošným zhodám taxonomy.py (aby sme nevložili diel do nezmyselnej kategórie)."""
+    n = _fold(name)
+    leaf = target_path[-1].lower()
+    # Stierač s textom 'včetně adaptéru' nesmie ísť do 'Servisné adaptéry & Kity'
+    if "servisné adaptéry" in leaf and re.search(r"stierac|sterac|wiper|ramienk", n):
+        return False
+    # Kvapalina do ostrekovačov nesmie ísť do 'Stierače'
+    if leaf == "stierače" and re.search(r"kvapalin|kapalin|nemrzn|zimn\w* zmes|letn\w* zmes", n):
+        return False
+    # Brúsny/lamelový/rezný kotúč nesmie ísť do 'Brzdové kotúče'
+    if leaf == "brzdové kotúče" and re.search(r"brusn|lamelov|rezn|diamantov|lestic|filcov|unasa", n):
+        return False
+    # Spojka hadicová / výfuková nesmie ísť do 'Spojkové sady'
+    if "spojkové sady" in leaf and re.search(r"vyfuk|hadic|rychlospojk|vzduch", n):
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Deterministické pravidlá (SK / CZ / PL / DE / EN)
 # Poradie = priorita (špecifické pred všeobecnými; None = vedome nezaradiť).
 # ---------------------------------------------------------------------------
 PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
-    # Vedome bez kategórie (generické OE názvy bez popisu typu dielu, čistý spojovací materiál)
+    # Vedome bez kategórie (generické OE názvy bez popisu typu dielu)
     (r"^originaln[yi] d[ie]l\b.{0,20}$", None),
     (r"^originaln[yi] d[ie]l \w+ nahradn[yi] d[ie]l", None),
-    (r"\b(skrutka|sroub|matica|matice|podlozka|spona|nit|klip|sruba|nakretka|podkladka)\b(?!.*(brzd|kol|vypust|odvzdus|ventil|hlav|olej|koles))", None),
+
+    # --- Výfukové spony, objímky, držiaky, spojky (PRED všeobecnými sponami/skrutkami!) ---
+    (r"vyfukov\w* (spon|objimk|drziak|drzak|zaves|tesnen|spojk|trubk|rurk|pruz)|"
+     r"(spona|objimka|spojka|drziak|drzak|zaves|tesnenie)\w*.{0,20}vyfuk|"
+     r"\b(fa1|bosal)\b.{0,25}(spona|spojka|objimka|drziak|zaves|tesnen|pruz|kruh)", [ND, V, "Výfukové tesnenia & pružiny"]),
+
+    # --- Náradie & Dielenské vybavenie (PRED autodielmi ako 'kotúč' / 'spojka' / 'kľúč'!) ---
+    (r"momentov\w* (kluc|klic)|dynamometr", [NARADIE, "Momentové náradie"]),
+    (r"lamelov\w* kotuc|brusn\w* kotuc|rezn\w* kotuc|diamantov\w* kotuc|kotuc\w* (brusn|rezn|lamelov|diamant|na kov|na drevo|na beton)|"
+     r"brusn\w* papier|brusn\w* platn|brusn\w* pas|brusn\w* hubk|brusn\w* mriezk|smirg", [NARADIE, "Dielenské vybavenie"]),
+    (r"pracovn\w* rukavic|nitrilov\w* rukavic|montazn\w* rukavic|ochrann\w* rukavic|\brukavice\b|"
+     r"ochrann\w* okuliar|respirator|pracovn\w* (odev|nohavic|bund|obuv|topank|vest|trik|ciapk)|"
+     r"ochran\w* sluch|sluchadl\w* ochrann|chranic\w* kolien", [NARADIE, "Dielenské vybavenie"]),
+    (r"tip-?topol|vulkaniz|zaplat\w* (na )?pneu|ventil\w* (na )?pneu|ventil\w* bezdus|zavazi\w* (na )?kol|vyvazov\w* zavaz|"
+     r"montpak|hustilk\w* pneu|manometer.{0,15}pneu|krieda na pneu|montazn\w* pasta na pneu|oprav\w* sad\w* pneu|"
+     r"knota na pneu|szydlo|zavazie naklep|zavazie lepiac", [NARADIE, "Pneumatiky & disky – náradie"]),
+    (r"stlacac piest|stahovak (pruzin|lozisk|capov|ramien|naboj)|vytahovak|odvzdusnovac brzd", [NARADIE, "Brzdy & podvozok – náradie"]),
+    (r"kluc na olejov\w* filt|odsavack\w* olej|aretac\w* rozvod|pripravok na rozvod|vana na (vypust|olej)|zberna nadoba na olej", [NARADIE, "Motor & olej – náradie"]),
+    (r"pacidl\w* na calun|stahovak list|prisavk\w* na sklo|karosarsk\w* (kladiv|lyzic|babk)|lestic\w* (kotuc|hubk|pad)|unasa\w* (kotuc|na suchy)|spachtl|tmelov\w* stierk", [NARADIE, "Karoséria & čalúnenie – náradie"]),
+    (r"multimeter|skusack\w* napat|hrubkomer|endoskop|posuvn\w* meradl|mikrometer|kompresiometer|refraktometer|hustomer|"
+     r"tester (bateri|brzdov|chlad|tlak)|diagnostik\w* (obd|auto|skener)", [NARADIE, "Diagnostika & meranie"]),
+    (r"\bracna\b|\bracne\b|\bracnov\w*|gola sada|nastrcn\w* (kluc|klic|hlavic)|ockoploch\w* kluc|vidlicov\w* kluc|"
+     r"imbusov\w* kluc|torxov\w* kluc|sada klucov|sada klicu|kluc (ockov|vidlic|trubkov|imbus|torx|nastavitel|francuz|hasak|kr[ií]zov|na koles)|"
+     r"hlavica (nastrcn|uderov|torx|imbus|1/2|1/4|3/8)|predlzenie (1/2|1/4|3/8)|kardan (1/2|1/4|3/8)", [NARADIE, "Kľúče & račne"]),
+    (r"hadicov\w* spon|pruzinov\w* spon|stahovaci\w* pask|viazaci\w* pask|eskapask|"
+     r"skrutkovac|sroubovak|sada bitov|bit\w* (torx|ph|pz|imbus)|vrtak\w*|zavitnik|zavitov\w* ock|"
+     r"kliest[ei]|stipack|kombina[cč]k|sikovk|nitovac|kladiv[oa]|pila\b|pilov\w* list|rezac\w* noz|olamovac\w* noz|"
+     r"zvinovac\w* meter|vodovah|uholnik|ceruzk\w* tesar|popisovac|fixk\w* priemys|"
+     r"zdvihak|podper\w* pod auto|najazd\w* ramp|lezadl\w* pod auto|dielensk\w* vozik|kufor na narad|taska na narad|organizer|"
+     r"lievik|kanister|olejnicka|maznic|pistol (ofukov|striekac|teplovzd|lepiac|nitovac|na tmel|na silikon|na pur)|"
+     r"hadic\w* vzduch|rychlospojk\w* vzduch|pneumatick\w* (utahov|racn|brusk|vrtack|kladiv)|"
+     r"aku (vrtack|skrutkovac|brusk|utahov|pila)|uhlov\w* brusk|priam\w* brusk|spajkovack|pajkovack|zvarack|"
+     r"svietidl\w* dielensk|celovk|pracovn\w* lamp|predlzovac\w* kabel|bubon predlz|"
+     r"\b(neo tools|yato|topex|graphite|rooks|vorel|sata|hogert|beta tools|ks tools|knipex|wera|wiha|bahco|stanley|gedore)\b", [NARADIE, "Dielenské vybavenie"]),
+
+    # --- ROMIX a karosárske príchytky / klipy ---
+    (r"\bromix\b|prichytk\w* (calun|tapac|dver|narazn|blatn|podbeh|list|interier|kryt|izolac|koberc|tesnen)|"
+     r"klip\w*.{0,25}(interier|podlah|oplast|obloz|calun|vypln|tapac|dver|blatn|podbeh|narazn)", [ND, K, "Interiér & obloženie"]),
+
+    # --- Autoelektronika & príslušenstvo (AMIO, KEETEC, doplnky) ---
+    (r"parkovac\w* senzor|parkovac\w* snimac|snimac,? parkovac|\bpdc\b|czujnik parkow|parksensor", [ELEKTRO_PRISL, "Parkovacie senzory"]),
+    (r"cuvaci\w* kamer|parkovaci\w* kamer", [ELEKTRO_PRISL, "Parkovacie kamery"]),
+    (r"autokamer|dashcam|palubn\w* kamer", [ELEKTRO_PRISL, "Autokamery"]),
+    (r"nabijack\w* (autobater|bater|do auta|usb)|startovaci\w* (kabel|kabl|zdroj|powerbank|booster)|"
+     r"menic napat|invertor|autozasuvk|rozdvojk\w* do auta|usb (adapter|nabijack|zasuvk)", [ELEKTRO_PRISL, "Nabíjanie & napájanie"]),
+    (r"vystrazn\w* (majak|svetl|trojuholnik)|led (rampa|pracovn\w* svetl|pasik|modul)|denne svietenie led", [ELEKTRO_PRISL, "Osvetlenie & výstražné svetlá"]),
+    (r"zmrstovaci\w* buzir|izolacn\w* pask|konektor\w* (faston|vidlick|ockov|spojovac)|kabelov\w* ok[oa]|poistkov\w* puzdr", [ELEKTRO_PRISL, "Inštalačný materiál"]),
+    (r"drziak (mobil|telefon)|autokoberc|gumov\w* rohoz|vanick\w* do kufr|potah\w* (sedad|volant)|"
+     r"slnecn\w* clon|osviezovac|vona do auta|skrabk\w* na lad|metlick\w* na sneh|snehov\w* retaz|"
+     r"lekarnick\w* do auta|reflexn\w* vest|tazn\w* lano(?!.*brzd)|upinaci\w* popruh|gurtna|pavuk na batoz|"
+     r"klakson|hukack|antena do auta|podlozk\w* pod spz|ramik (spz|ecv)|krytk\w* (ventil|skrutiek kolies)|puklic", [ELEKTRO_PRISL, "Komfort & doplnky"]),
+
+    # --- Čistý spojovací materiál bez kontextu dielu -> vedome bez kategórie ---
+    (r"\b(skrutka|sroub|matica|matice|podlozka|nit|sruba|nakretka|podkladka)\b(?!.*(brzd|kol|vypust|odvzdus|ventil|hlav|olej|koles|vyfuk))", None),
 
     # --- Svetlá (pred zrkadlami kvôli smerovkám v zrkadle) ---
-    (r"blikac|smerov[ey] svet|odrazk|denne svetlo|denni svic|svetlomet|hlavn\w* svetl|zadn\w* svetl|"
+    (r"blikac|smerov[ey] svet|smerovk|odrazk|denne svetlo|denni svic|svetlomet|hlavn\w* svetl|zadn\w* svetl|"
      r"koncov\w* svetl|hmlov|mlhov|\bsvetlo\b|\bsvetla\b|osvetleni|osvetlenie|\blampa\b|"
      r"reflektor|kierunkowskaz|swiatl[oa]|scheinwerfer|ruckleucht|headlight|taillight|fog light", [ND, K, "Svetlomety & svetlá"]),
-    (r"zrkadl|zrcatk|zpetn\w* zrc|lusterk|spiegel|mirror", [ND, K, "Spätné zrkadlá"]),
-    (r"stierac|sterac|stieraci|wiper|aerotwin|\btwin \d+|wycieraczk|wischblatt|scheibenwisch", [ND, K, "Stierače"]),
+    (r"zrkadl|zrcatk|zpetn\w* zrc|lusterk|spiegel|mirror|sklo zrkadl|kryt zrkadl", [ND, K, "Spätné zrkadlá"]),
+    (r"stierac|sterac|stieraci|wiper|aerotwin|\btwin \d+|wycieraczk|wischblatt|scheibenwisch|ramienk\w* stierac|ostrekovac\w* (skl|svetl|trysk|cerpadl)", [ND, K, "Stierače"]),
     (r"\b\d{2,3} ?ah\b|akumulator|autobateri|startovaci bateri|\bbateria\b|\bbaterie\b|autobatterie|car battery", [ND, E, "Autobatérie"]),
 
     # --- Brzdy ---
@@ -130,9 +203,9 @@ PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
     (r"strmen|trmen|zacisk hamulc|bremssattel|brake caliper|odvzdusn\w* (sroub|ventil|skrutk)|odvetr\w* (sroub|ventil)|ventilacn\w* skrutk|(pist|piest)\w*.{0,25}brzd|brzd\w*.{0,25}(pist|piest)", [ND, B, "Brzdové strmene"]),
     (r"brzdov\w* (hadic|rurk|trubk|potrub)|hadick\w* brzd|hlavn\w* brzdov\w* val|kolov\w* brzdov\w* val|"
      r"brzdov\w* valec|brzdov\w* valc|valec kolov\w* brzd|brzd\.? hadic|(nadob|nadrz|nadrzk)\w*.{0,20}brzd|"
-     r"regulator brzd\w* (sily|tlaku)|przewod hamulc|cylinderek hamulc|pompa hamulc|bremsschlauch|radbremszyl|brake hose", [ND, B, "Brzdové hadice & valčeky"]),
+     r"regulator brzd\w* (sily|tlaku)|posilnovac brzd|posilovac brzd|przewod hamulc|cylinderek hamulc|pompa hamulc|bremsschlauch|radbremszyl|brake hose", [ND, B, "Brzdové hadice & valčeky"]),
     (r"celist|celust|brzdov\w* bub|\bbuben\b|bubnov|szczek\w* hamulc|beben hamulc|bremstrommel|bremsback|brake shoe|brake drum", [ND, B, "Bubnové brzdy & čeluste"]),
-    (r"lank\w*.{0,20}brzd|lano.{0,25}brzd|tazn\w* lano|brzdov\w* (lank|lano|kabel)|parkovac\w* brzd|"
+    (r"lank\w*.{0,20}brzd|lano.{0,25}brzd|brzdov\w* (lank|lano|kabel)|parkovac\w* brzd|"
      r"rucn\w* brzd|park\.? ?brzd|park s taznym|linka hamulc|handbremsseil|handbrake cable", [ND, B, "Ručná brzda & laná"]),
     (r"\babs\b|snimac otac|snimac pocet otac|otackov\w* (snimac|senzor|cidl)|snimac,? pocet|czujnik abs|raddrehzahl|wheel speed sensor", [ND, E, "ABS / otáčkové senzory"]),
 
@@ -150,10 +223,10 @@ PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
     (r"lambda|sonda lambda|oxygen sensor|lambdasonde", [ND, V, "Lambda sondy"]),
     (r"\bnox\b", [ND, E, "Lambda & NOx senzory"]),
     (r"(koncov|stredn|predn|zadn)\w* tlumic(?! perov)|tlumic vyfuk|tlmic vyfuk|vyfukov\w* tl[u]?mic|tlumik (koncow|srodkow|wydech)|endschalldampf|auspufftopf|muffler", [ND, V, "Tlmiče výfuku"]),
-    (r"vyfuk|wydech|auspuff|exhaust", [ND, V, "Výfukové tesnenia & pružiny"]),
+    (r"vyfuk|wydech|auspuff|exhaust|pletenec|vlnovec", [ND, V, "Výfukové tesnenia & pružiny"]),
 
     # --- Podvozok & náprava ---
-    (r"lozisk\w* kol|lozisko kola|sada lozisk\w* kol|naboj kol|nabe kol|lozisk\w* naboj|lozysk\w* kol|piasta kol|radlager|wheel bearing|wheel hub", [ND, N, "Ložiská kolies"]),
+    (r"lozisk\w* kol|lozisko kola|sada lozisk\w* kol|naboj kol|nabe kol|lozisk\w* naboj|lozysk\w* kol|piasta kol|radlager|wheel bearing|wheel hub|skrutk\w* koles|matic\w* koles|stifty koles", [ND, N, "Ložiská kolies"]),
     (r"(spojovac\w* tyc|tyc\w*|tyck\w*|spojk\w*|drzak|ulozen\w*|pouzdr\w*|silentblok\w*|guma|lacznik).{0,25}stabiliz|koppelstange|sway bar link", [ND, N, "Spojové tyče"]),
     (r"stabiliz|stabi\b", [ND, N, "Stabilizátory"]),
     (r"lozisk\w*,? pruzn\w* vzper|horn\w* uloz\w*.{0,15}(tlmic|tlumic|vzper)|uloz\w* (tlmic|tlumic|pruzn\w* vzper)|domek (tlmic|tlumic)|pruzinov\w* (misa|tanier)|miska pruzin|tanier pruzin", [ND, N, "Tlmiče & pružiny"]),
@@ -162,7 +235,7 @@ PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
      r"amortyzator|sprezyna zawiesz|stossdampfer|fahrwerksfeder|shock absorber|coil spring", [ND, N, "Tlmiče & pružiny"]),
     (r"(nosny|kloubov|gulov|zaves\w*) (klb|kloub|cep|cap)|kulov\w* cep|sworzen wahacz|traggelenk|ball joint", [ND, N, "Guľové čapy & spoje"]),
     (r"silentblok|ulozeni ramen|ulozenie ramen|pouzdro ramen|ulozeni,? ridic|ulozenie,? riad|tuleja wahacz|querlenkerlager", [ND, N, "Silentbloky"]),
-    (r"rameno|ramena|ridic\w* pak|riadiac\w* rameno|vzpera napr|priecne rameno|pricne rameno|nahon\w* rameno|wahacz|querlenker|control arm", [ND, N, "Ramena & čapy"]),
+    (r"rameno|ramena|ridic\w* pak|riadiac\w* rameno|vzpera napr|priecne rameno|pricne rameno|nahon\w* rameno|wahacz|querlenker|control arm|napravnic|tehlice|tehlica", [ND, N, "Ramena & čapy"]),
 
     # --- Riadenie ---
     (r"axialn\w* (kloub|klb|cep)|hlav\w* (pricne|priecne|spojovac)|spojovac\w* tyc|tyc riad|koncovk\w* (spojov|tyce)|"
@@ -196,7 +269,7 @@ PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
     (r"zapalovac\w* civk|zapalovac\w* ciev|zapalovac\w* modul|cewka zaplon|zundspule|ignition coil", [ND, E, "Zapaľovacie cievky"]),
     (r"svick|svieck|zhavic|swieca (zaplon|zarow)|zundkerze|gluhkerze|spark plug|glow plug", [ND, M, "Sviečky & zapaľovanie"]),
     (r"sac\w* potrub|sacie potrub|plnic\w* vzduch|turbodmychadl|turboduchadl|\bturba\b|\bturbo\b|intercooler|nasavan\w* vzduch|dmychadl|trubkov\w* modul|sac\w* (trubk|modul)|turbosprezark|turbolader", [ND, M, "Turbá & sanie"]),
-    (r"vstrik|vstrek|trysk|palivov\w* (cerpadl|pump)|dopravni cerpadl|vysokotlak|pompa paliw|wtryskiwacz|kraftstoffpumpe|einspritzdus|fuel pump|injector", [ND, M, "Palivové čerpadlá & vstreky"]),
+    (r"vstrik|vstrek|trysk|palivov\w* (cerpadl|pump|nadrz|hadic|potrub)|dopravni cerpadl|vysokotlak|pompa paliw|wtryskiwacz|kraftstoffpumpe|einspritzdus|fuel pump|injector", [ND, M, "Palivové čerpadlá & vstreky"]),
     (r"kryt hlavy valc|veko hlavy valc|tesn\w* (veka|krytu) hlavy|odvetran\w* klikov|odvetr\w* kluk|odlucovac\w* olej|"
      r"ventil,? odvetr|hadic\w*,? (od)?vetrani klikov|(sroub|skrutk)\w*.{0,15}hlav\w* valc|protimrazov\w* zatk|mrazov\w* zatk|"
      r"tesnen|tesnic|gufer|hridelov\w* kruh|semerink|o-krouzek|krouzek tesn|uszczelk|simmering|dichtung|gasket", [ND, M, "Tesnenia motora & sania"]),
@@ -216,43 +289,44 @@ PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
     (r"snimac otac|snimac polohy (vack|klik)|impulsn\w* snimac|senzor polohy (vack|klik)|generator impuls|czujnik polozenia wal|kurbelwellensensor|nockenwellensensor", [ND, E, "ABS / otáčkové senzory"]),
     (r"starter|spoustec|alternator|generator|regulator generat|volnobezn\w* (spojk|klad)\w* generat|rozrusznik|anlasser|lichtmaschine", [ND, E, "Štartéry & alternátory"]),
     (r"\brele\b|pojistk|poistk|przekaznik|bezpiecznik|relais|fuse", [ND, E, "Relé & poistky"]),
-    (r"(snimac|cidlo|senzor|teplot)\w*.{0,25}chlad\w* (kapalin|kvapalin)|snimac teplot|cidlo teplot|cidlo,? teplot|tlakov\w* (cidl|spinac|snimac)|snimac tlak|snimac plnic|cidlo tlak|snimac,? tlak|snimac,? teplot|czujnik temperatur|czujnik cisnien|temperatursensor|drucksensor|vaha vzduchu|prietokomer|przeplywomierz|luftmassenmesser|maf sensor", [ND, E, "Teplotné & tlakové čidlá"]),
+    (r"(snimac|cidlo|senzor|teplot)\w*.{0,25}chlad\w* (kapalin|kvapalin)|snimac teplot|cidlo teplot|cidlo,? teplot|tlakov\w* (cidl|spinac|snimac)|snimac tlak|snimac plnic|cidlo tlak|snimac,? tlak|snimac,? teplot|czujnik temperatur|czujnik cisnien|temperatursensor|drucksensor|vaha vzduchu|prietokomer|przeplywomierz|luftmassenmesser|maf sensor|spinac (brzd|spiatock|svetiel|olej)", [ND, E, "Teplotné & tlakové čidlá"]),
     (r"ridic\w* jednotk|riadiac\w* jednotk|sterownik|steuergerat", [ND, E, "Riadiace jednotky"]),
     (r"kabel|konektor|svazek|zvazok|kabelaz|kabelov|wiazka|stecker", [ND, E, "Káble & konektory"]),
-    (r"parkovac\w* senzor|parkovac\w* snimac|snimac,? parkovac|\bpdc\b|czujnik parkow|parksensor", [ELEKTRO_PRISL, "Parkovacie senzory"]),
 
     # --- Karoséria & svetlá ---
     (r"elektromotor\w*.{0,30}(okn|zvedac)|zvedac\w* okn|zdvihac\w* okn|spinac\w* (stahovan|zvedac)\w* okn|stahovan\w* okien|stahovani oken|zvedac\w* (zariz\w* )?oken|zvedaci zarizeni|okenn\w* (spinac|zvedac)|stahovac\w* (mechanizm|okn)|mechanizm\w* okn|podnosnik szyb|fensterheber|window regulator", [ND, K, "Sťahovače okien"]),
     (r"elektromotor\w*.{0,30}(sterac|stierac)|motor (sterac|stierac)", [ND, K, "Stierače"]),
     (r"plynov\w* (vzper|pruz|pist)|elektrick\w* vzper|vzpera (dveri|kufr|kapot|batozin)|vzpera,? (kufr|zavazad)|teleskopick\w* vzp|silownik klap|gasfeder|gas strut", [ND, K, "Plynové vzpery"]),
-    (r"naraznik|narazn\w* (drziak|vyztuz)|vyztuha naraz|zderzak|stossstange|bumper", [ND, K, "Nárazníky & držiaky"]),
-    (r"mrizk|mriezk|blatnik|podbeh|lem blatn|(mask|mriez)\w*.{0,20}list|list\w*.{0,20}(mask|mriez)|blotnik|nadkole|atrapa chlodn|kotflugel|fender", [ND, K, "Blatníky & mriežky"]),
+    (r"naraznik|narazn\w* (drziak|vyztuz|mriezk|spoiler|krytk)|vyztuha naraz|spoiler|difuzor|zderzak|stossstange|bumper|tazn\w* (oko|hak|zariaden)", [ND, K, "Nárazníky & držiaky"]),
+    (r"mrizk|mriezk|blatnik|podbeh|lem blatn|kapot|predn\w* celo|stena chladic|prah\b|prahy\b|kryt pod motor|kryt motor|van\w* pod motor|(mask|mriez)\w*.{0,20}list|list\w*.{0,20}(mask|mriez)|blotnik|nadkole|atrapa chlodn|kotflugel|fender", [ND, K, "Blatníky & mriežky"]),
     (r"celn\w* sklo|autosklo|zadn\w* sklo|bocn\w* sklo|szyba (czolow|przedn|tyln)|windschutzscheibe", [ND, K, "Autosklá"]),
-    (r"\bzamek\b|\bzamok\b|zamk|vlozka zamku|klika dveri|klucka dveri|ovladac zamku|uchyceni dver|zaves\w* dver|rukovat\w* dver|madlo dver|centraln\w* zamyk|klic|kluc|klamka|zamek drzwi|turschloss", [ND, K, "Zámky & kľúče"]),
+    (r"\bzamek\b|\bzamok\b|zamk|vlozka zamku|klika dveri|klucka dveri|ovladac zamku|uchyceni dver|zaves\w* dver|rukovat\w* dver|madlo dver|centraln\w* zamyk|klic|kluc|klamka|zamek drzwi|turschloss|dvere\b|obmedzovac dver", [ND, K, "Zámky & kľúče"]),
     (r"izolac\w* motorov\w* prostor|odhlucn|tlumic\w* hluku motor|izolac\w* hlukov|hlukov\w* izolac", [ND, K, "Odhlučnenie"]),
-    (r"klip\w*.{0,25}(interier|podlah|oplast|obloz|calun|vypln)|(interier|podlah|oplast|obloz)\w*.{0,10}klip", [ND, K, "Interiér & obloženie"]),
     (r"ozdobn\w*.{0,15}list|ochrann\w* list|list\w*,? (dver|blatnik|naraznik|prah|bocn|strech|okn)|bocn\w* list|klip,? (ozdob|ochran)|lisovan\w* list", [ND, K, "Nárazníky & držiaky"]),
 
     # --- Kvapaliny & oleje ---
+    (r"kvapalin\w* do ostrekovac|kapalin\w* do ostrekovac|zmes do ostrekovac|ostrekovac\w* zmes", [KOZ, "Exteriér & umývanie"]),
     (r"nemrzn\w* kapalin|nemrzn\w* kvapalin|antifreeze|chladiac\w* kvapalin|chladici kapalin\w*(?!.{0,10}(nadrz|hadic|vedeni|priruba|trubk))|plyn chlodn|kuhlerfrostschutz", [OLEJ, "Chladiace kvapaliny"]),
     (r"brzdov\w* kapalin|brzdov\w* kvapalin|brake fluid|\bdot ?[345]\b|plyn hamulc|bremsflussigkeit", [OLEJ, "Brzdové kvapaliny"]),
     (r"prevodov\w* olej|olej.{0,15}prevodov|\batf\b|\bdsg\b|olej przekladni|getriebeol|gear oil|75w-?\d+|80w-?\d+|85w-?\d+", [OLEJ, "Prevodové oleje"]),
     (r"olej.{0,15}(posilnovac|servoriad|servo|hydraul)|\bchf\b|\bpsf\b|servool|power steering fluid", [OLEJ, "Posilňovač riadenia"]),
 
-    # --- Autochémia, dielenská chémia, autokozmetika (z qparts_categories.py) ---
+    # --- Autochémia, dielenská chémia, autokozmetika ---
     (r"adblue|ad blue|ad-blue|mocovin|\bscr\b|noxy", [CHEM, "AdBlue & SCR"]),
     (r"preplach|vyplach|engine flush|motor flush|engine clean|engine shampoo|cistenie motora", [CHEM, "Výplachy motora"]),
     (r"stop (strat|unik|olejov)|proti uniku|unik\w* oleja|stop leak|tesniac\w* hmot|tesnenie unik", [CHEM, "Tesnenie únikov"]),
     (r"cistic\w* (na )?retaz|retaz\w* cistic|odmastov|cistic\w* brzd|zmywacz hamulc|bremsenreiniger|brake cleaner", [DIEL, "Čističe bŕzd & Odmasťovače"]),
     (r"odhrdzov|uvolnov|wd-?40|rostloser", [DIEL, "Odhrdzovače & Uvoľňovače"]),
-    (r"mazac\w* sprej|vazelin|mazivo|\bpasta\b mazac|smar\b|schmierfett|grease", [DIEL, "Mazivá & Pasty"]),
-    (r"tmel|lepidl|silikon|silicone|kleber|adhesive", [DIEL, "Tesnenia & Lepidlá"]),
+    (r"mazac\w* sprej|vazelin|mazivo|\bpasta\b mazac|smar\b|schmierfett|grease|medena pasta|keramicka pasta", [DIEL, "Mazivá & Pasty"]),
+    (r"tmel|lepidl|silikon|silicone|kleber|adhesive|sekundov\w* lepid|epoxid|tesniac\w* tmel", [DIEL, "Tesnenia & Lepidlá"]),
+    (r"sprej|aerosol|zinkov\w* sprej|farba v spreji|lak v spreji|zakladn\w* farba", [DIEL, "Aerosóly & Spreje"]),
     (r"priso?d|prisad|aditiv|additive|oktan|cetan|ceraprotect|diesel system|petrol system|common rail|cistic\w* (benzin|nafto|diesel)|system cleaner", [CHEM, "Aditíva do nafty & benzínu"]),
-    (r"kartac|aplikator|houba|stetec|utierk|mikrovlakn|handri", [KOZ, "Detailingové náradie"]),
+    (r"mikrovlakn|utierk\w* (z )?mikro|handri|uterak\w* na susen", [KOZ, "Mikrovlákno & utierky"]),
+    (r"kartac|aplikator|houba|hubk\w* na umyv|stetec", [KOZ, "Detailingové náradie"]),
     (r"deironiz|cistic disk|cistic kolies|dressing.{0,15}pneu|lesk na pneu", [KOZ, "Disky & pneumatiky"]),
     (r"kokpit|cockpit|cistic koze|cistic calun", [KOZ, "Interiér"]),
     (r"vosk|lestenie|lestic|\bwax\b|polish|brusna pasta|keramick\w* (ochran|povlak)", [KOZ, "Leštenie & vosky"]),
-    (r"autosampon|sampon na auto|aktivna pena|odstranovac hmyz|cistic skiel|tekute stierac|proti zahmliev", [KOZ, "Exteriér & umývanie"]),
+    (r"autosampon|sampon na auto|aktivna pena|odstranovac hmyz|cistic skiel|tekute stierac|proti zahmliev|rozmrazovac", [KOZ, "Exteriér & umývanie"]),
 ]
 _PART_RX = [(re.compile(rx), path) for rx, path in PART_RULES]
 
@@ -349,14 +423,12 @@ class LiveCategoryTree:
         if not clean:
             return None
 
-        # 1. Presná cesta od koreňa (alebo najdlhší ne-generický prefix)
         for length in range(len(clean), 0, -1):
             sub = tuple(p.lower() for p in clean[:length])
             cid = self.id_by_path_lower.get(sub)
             if cid and self.is_valid_specific_id(cid):
                 return cid, self.path_by_id[cid]
 
-        # 2. Match na listový názov (preferuj zhodu rodiča ak existuje viac vetiev)
         leaf = clean[-1].lower()
         cands = [cid for cid in self.ids_by_name_lower.get(leaf, []) if self.is_valid_specific_id(cid)]
         if len(cands) == 1:
@@ -368,13 +440,11 @@ class LiveCategoryTree:
                 full_lower = [x.lower() for x in self.path_by_id[cid]]
                 if parent_want in full_lower:
                     return cid, self.path_by_id[cid]
-            # preferuj vetvu Náhradné diely ak je požadovaná
             if clean[0].lower() == ND.lower():
                 for cid in cands:
                     if self.path_by_id[cid][0].lower() == ND.lower():
                         return cid, self.path_by_id[cid]
 
-        # 3. Skús predposledný uzol (L2) ak L3 neexistuje v obchode
         if len(clean) >= 2:
             mid = clean[-2].lower()
             cands2 = [cid for cid in self.ids_by_name_lower.get(mid, []) if self.is_valid_specific_id(cid)]
@@ -437,7 +507,6 @@ def expected_by_promote(name: str, sku: str, src: str) -> Optional[List[str]]:
 
 
 def check_category_qa(name: str, sku: str, src: str, cats: List[str]) -> Optional[str]:
-    """Vráti None ak kategória prejde promote_drafts QA, inak 'no_category' alebo 'wrong_category'."""
     specific = [c for c in cats if c.lower() not in GENERIC_CATS and not c.lower().startswith("[orphan]")]
     if not specific:
         return "no_category"
@@ -469,7 +538,6 @@ def classify_product(
     reason: str,
     tree: LiveCategoryTree,
 ) -> Tuple[Optional[Tuple[int, List[str]]], str]:
-    """Vráti ((wc_cat_id, full_path_names), layer_name) alebo (None, 'unmatched')."""
     name = str(p.get("name") or "").strip()
     sku = str(p.get("sku") or "").strip()
     brand = str(meta.get("_sg_brand") or meta.get("brand") or "").strip()
@@ -479,13 +547,13 @@ def classify_product(
         if not resolved:
             return None
         cid, full_path = resolved
-        # Over proti presnej QA logike promote_drafts (zapisujeme leaf ID -> WC vráti leaf name)
+        if not is_sane_assignment(name, full_path):
+            return None
         if check_category_qa(name, sku, src, [full_path[-1]]) is not None:
-            # Skús priradiť aj rodičovské ID ak promote hľadá rodiča, alebo odmietni
             return None
         return (cid, full_path), layer
 
-    # 1. Pre wrong_category: najprv presne to, čo očakáva promote_drafts (taxonomy.match_keyword_category)
+    # 1. Pre wrong_category: presne čo očakáva promote_drafts, ale cez sanity guardrail
     exp = expected_by_promote(name, sku, src)
     if exp:
         hit = _accept(exp, "taxonomy_expected")
@@ -493,22 +561,28 @@ def classify_product(
             return hit
 
     if reason == "wrong_category":
-        # Ak expected z taxonomy neexistuje priamo v WC strome, skús regex pravidlá (stále overené cez QA!)
         rpath = match_regex_rules(name)
         hit = _accept(rpath, "regex_for_wrong")
         if hit:
             return hit
-        return None, "wrong_unresolvable"
+        return None, "wrong_guarded_or_unresolvable"
 
     # 2. Pre no_category:
-    # Layer 1: taxonomy.match_keyword_category (s brand)
+    # Layer 1: Rozšírené deterministické regex pravidlá na názov (presnejšie pre náradie/výfuky/diely)
+    rpath = match_regex_rules(name)
+    if rpath:
+        hit = _accept(rpath, "regex_name")
+        if hit:
+            return hit
+
+    # Layer 2: taxonomy.match_keyword_category (s brand)
     if brand:
         tpath = match_keyword_category({"name": name, "sku": sku, "brand": brand, "description": ""})
         hit = _accept(tpath, "taxonomy_brand")
         if hit:
             return hit
 
-    # Layer 2: Supplier category meta polia
+    # Layer 3: Supplier category meta polia
     for mk in META_CAT_KEYS:
         val = meta.get(mk)
         if not val:
@@ -522,33 +596,23 @@ def classify_product(
             val_str = str(val).strip()
         if not val_str:
             continue
-        # Skús priamy LKQ needle
         lkq_p = resolve_lkq_needle(val_str)
         if lkq_p:
             hit = _accept(lkq_p, f"meta_lkq:{mk}")
             if hit:
                 return hit
-        # Skús taxonomy na meta kategóriu
         tp = match_keyword_category({"name": val_str, "sku": "", "brand": "", "description": ""})
         if tp:
             hit = _accept(tp, f"meta_tax:{mk}")
             if hit:
                 return hit
-        # Skús naše regexy na meta kategóriu
         rp = match_regex_rules(val_str)
         if rp:
             hit = _accept(rp, f"meta_rx:{mk}")
             if hit:
                 return hit
 
-    # Layer 3: Rozšírené deterministické regex pravidlá na názov
-    rpath = match_regex_rules(name)
-    if rpath:
-        hit = _accept(rpath, "regex_name")
-        if hit:
-            return hit
-
-    # Layer 4: Bezpečný fallback na short_description (len cez taxonomy s jeho blocklistom)
+    # Layer 4: Bezpečný fallback na short_description
     short_desc = str(p.get("short_description") or "").strip()
     if short_desc and len(short_desc) < 800:
         clean_sd = re.sub(r"<[^>]+>", " ", short_desc)
@@ -607,7 +671,7 @@ def iter_drafts(
         if len(items) < 100:
             break
         page += 1
-        if page % 15 == 0:
+        if page % 25 == 0:
             LOG.info("Načítaných %d konceptov (strana %d)...", seen, page)
         if page_sleep > 0:
             time.sleep(page_sleep)
@@ -643,11 +707,13 @@ def main() -> int:
     by_supplier_fixed = Counter()
     by_layer = Counter()
     by_target_path = Counter()
-    unmatched_samples: List[str] = []
+    unmatched_by_sup_samples: Dict[str, List[str]] = defaultdict(list)
+    unmatched_seen_prefix: Dict[str, set] = defaultdict(set)
     unmatched_tokens = Counter()
-    unmatched_meta_keys = Counter()
     assigned_samples: List[str] = []
+    assigned_seen_prefix = set()
     wrong_samples: List[str] = []
+    wrong_seen_prefix = set()
     backup_records: List[Dict[str, Any]] = []
 
     pending_updates: List[Dict[str, Any]] = []
@@ -706,14 +772,13 @@ def main() -> int:
         resolved, layer = classify_product(p, meta, src, reason, tree)
         if not resolved:
             stats[f"unmatched_{reason}"] += 1
-            if len(unmatched_samples) < 40:
-                unmatched_samples.append(f"[{src}|{reason}] {name[:100]}")
+            pfx = " ".join(_fold(name).split()[:2])
+            if len(unmatched_by_sup_samples[src]) < 12 and pfx not in unmatched_seen_prefix[src]:
+                unmatched_seen_prefix[src].add(pfx)
+                unmatched_by_sup_samples[src].append(f"[{src}|{reason}] {name[:90]}")
             for tok in _fold(name).split()[:4]:
                 if len(tok) >= 3 and not tok.isdigit():
                     unmatched_tokens[tok] += 1
-            for mk in meta:
-                if "cat" in mk.lower() or "type" in mk.lower() or "group" in mk.lower():
-                    unmatched_meta_keys[mk] += 1
             continue
 
         cid, full_path = resolved
@@ -724,9 +789,12 @@ def main() -> int:
         by_layer[layer] += 1
         by_target_path[path_str] += 1
 
-        if reason == "no_category" and len(assigned_samples) < 25:
+        pfx = " ".join(_fold(name).split()[:2])
+        if reason == "no_category" and len(assigned_samples) < 25 and pfx not in assigned_seen_prefix:
+            assigned_seen_prefix.add(pfx)
             assigned_samples.append(f"[{src}|{layer}] {name[:75]} -> {path_str}")
-        elif reason == "wrong_category" and len(wrong_samples) < 20:
+        elif reason == "wrong_category" and len(wrong_samples) < 20 and pfx not in wrong_seen_prefix:
+            wrong_seen_prefix.add(pfx)
             wrong_samples.append(f"[{src}|{layer}] {name[:65]}: {cats} -> {path_str}")
 
         old_hold = str(meta.get("_sg_hold_reason") or "")
@@ -754,7 +822,7 @@ def main() -> int:
 
         if len(pending_updates) >= args.batch_size:
             flush_batch()
-            if stats["matched"] % 200 == 0:
+            if stats["matched"] % 500 == 0:
                 LOG.info("Priebežne: scanned=%d matched=%d written=%d errors=%d",
                          stats["scanned"], stats["matched"], stats["written"], stats["write_errors"])
 
@@ -778,7 +846,6 @@ def main() -> int:
         "by_layer": dict(by_layer.most_common(20)),
         "top_target_paths": dict(by_target_path.most_common(25)),
         "top_unmatched_tokens": dict(unmatched_tokens.most_common(30)),
-        "unmatched_cat_meta_keys": dict(unmatched_meta_keys.most_common(20)),
     }
 
     if args.backup:
@@ -788,7 +855,7 @@ def main() -> int:
         )
     if args.report:
         Path(args.report).write_text(
-            json.dumps({**summary, "assigned_samples": assigned_samples, "wrong_samples": wrong_samples, "unmatched_samples": unmatched_samples}, ensure_ascii=False, indent=2),
+            json.dumps({**summary, "assigned_samples": assigned_samples, "wrong_samples": wrong_samples, "unmatched_by_supplier": dict(unmatched_by_sup_samples)}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
@@ -799,21 +866,21 @@ def main() -> int:
     LOG.info("By supplier reason: %s", json.dumps(summary["by_supplier_reason"], ensure_ascii=False))
     LOG.info("By supplier fixed:  %s", json.dumps(summary["by_supplier_fixed"], ensure_ascii=False))
     LOG.info("By layer:           %s", json.dumps(summary["by_layer"], ensure_ascii=False))
-    LOG.info("Unmatched cat meta keys: %s", json.dumps(summary["unmatched_cat_meta_keys"], ensure_ascii=False))
     LOG.info("Top unmatched tokens: %s", json.dumps(summary["top_unmatched_tokens"], ensure_ascii=False))
 
     if assigned_samples:
         LOG.info("--- Ukážka zaradení (no_category) ---")
-        for line in assigned_samples[:20]:
+        for line in assigned_samples[:25]:
             LOG.info("  %s", line)
     if wrong_samples:
         LOG.info("--- Ukážka opráv (wrong_category) ---")
-        for line in wrong_samples[:15]:
+        for line in wrong_samples[:20]:
             LOG.info("  %s", line)
-    if unmatched_samples:
-        LOG.info("--- Ukážka nezaradených (na doplnenie pravidiel) ---")
-        for line in unmatched_samples[:30]:
-            LOG.info("  %s", line)
+    if unmatched_by_sup_samples:
+        LOG.info("--- Ukážka nezaradených podľa dodávateľa ---")
+        for sup, items in sorted(unmatched_by_sup_samples.items()):
+            for line in items[:8]:
+                LOG.info("  %s", line)
 
     print("SG_AUTOCAT_RESULT " + json.dumps(summary, ensure_ascii=False), flush=True)
     return 1 if stats["write_errors"] > 0 else 0
