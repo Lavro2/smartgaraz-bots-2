@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from taxonomy import match_keyword_category  # noqa: E402
+from taxonomy import match_keyword_category, repair_false_tool_category  # noqa: E402
 try:
     from supplier_category_map import resolve_lkq_needle  # noqa: E402
 except Exception:
@@ -164,10 +164,10 @@ PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
      r"imbusov\w* kluc|torxov\w* kluc|sada klucov|sada klicu|kluc (ockov|vidlic|trubkov|imbus|torx|nastavitel|francuz|hasak|kr[ií]zov|na koles)|"
      r"hlavica (nastrcn|uderov|torx|imbus|1/2|1/4|3/8)|predlzenie (1/2|1/4|3/8)|kardan (1/2|1/4|3/8)", [NARADIE, "Kľúče & račne"]),
     (r"hadicov\w* spon|pruzinov\w* spon|stahovaci\w* pask|viazaci\w* pask|eskapask|"
-     r"skrutkovac|sroubovak|sada bitov|bit\w* (torx|ph|pz|imbus)|vrtak\w*|zavitnik|zavitov\w* ock|"
+     r"skrutkovac(?!i)|sroubovak(?!i)|sada bitov|bit\w* (torx|ph|pz|imbus)|vrtak\w*|zavitnik|zavitov\w* ock|"
      r"kliest[ei]|stipack|kombina[cč]k|sikovk|nitovac|kladiv[oa]|pila\b|pilov\w* list|rezac\w* noz|olamovac\w* noz|"
      r"zvinovac\w* meter|vodovah|uholnik|ceruzk\w* tesar|popisovac|fixk\w* priemys|"
-     r"zdvihak|podper\w* pod auto|najazd\w* ramp|lezadl\w* pod auto|dielensk\w* vozik|kufor na narad|taska na narad|organizer|"
+     r"zdvihak(?!.*(?:peugeot|citroen|renault|okn|oken|pouzit|originaln))|podper\w* pod auto|najazd\w* ramp|lezadl\w* pod auto|dielensk\w* vozik|kufor na narad|taska na narad|organizer|"
      r"lievik|kanister|olejnicka|maznic|pistol (ofukov|striekac|teplovzd|lepiac|nitovac|na tmel|na silikon|na pur)|"
      r"hadic\w* vzduch|rychlospojk\w* vzduch|pneumatick\w* (utahov|racn|brusk|vrtack|kladiv)|"
      r"aku (vrtack|skrutkovac|brusk|utahov|pila)|uhlov\w* brusk|priam\w* brusk|spajkovack|pajkovack|zvarack|"
@@ -686,6 +686,240 @@ def iter_drafts(
             time.sleep(page_sleep)
 
 
+
+def tools_category_ids(tree: LiveCategoryTree) -> set:
+    ids = set()
+    for cid, path in tree.path_by_id.items():
+        if path and path[0].lower() == NARADIE.lower():
+            ids.add(cid)
+    return ids
+
+
+def product_in_tools(p: Dict[str, Any], tool_ids: set) -> bool:
+    for c in p.get("categories") or []:
+        try:
+            if int(c.get("id")) in tool_ids:
+                return True
+        except Exception:
+            pass
+    names = [x.lower() for x in get_cat_names(p)]
+    tool_names = {
+        "náradie & vybavenie", "diagnostika & meranie", "kľúče & račne", "momentové náradie",
+        "brzdy & podvozok – náradie", "motor & olej – náradie",
+        "karoséria & čalúnenie – náradie", "pneumatiky & disky – náradie",
+        "dielenské vybavenie", "etikety & označenie", "servisné adaptéry & kity",
+    }
+    return any(n in tool_names for n in names)
+
+
+def iter_status_products(session, url, auth, status: str, page_sleep: float):
+    page = 1
+    fields = "id,name,sku,status,categories,short_description,meta_data"
+    while True:
+        r = req_retry(
+            session, "GET", f"{url}/wp-json/wc/v3/products", auth,
+            params={
+                "status": status,
+                "per_page": 100,
+                "page": page,
+                "orderby": "id",
+                "order": "desc",
+                "_fields": fields,
+            },
+        )
+        r.raise_for_status()
+        items = r.json()
+        if not items:
+            break
+        for it in items:
+            yield it
+        if len(items) < 100:
+            break
+        page += 1
+        if page_sleep > 0:
+            time.sleep(page_sleep)
+
+
+VERIFY_NEEDLES = [
+    "kluc p 308 508",
+    "98004801zd",
+    "kluc peugeot 2008",
+    "skrutkovaci kryt",
+    "sencom",
+    "1607115280",
+    "zdvihak peugeot",
+]
+
+
+def audit_tools(args) -> int:
+    """Vyčistí falošné diely z Náradie & Vybavenie (publish + draft)."""
+    apply = bool(args.apply and not args.dry_run)
+    url, auth = wc_creds()
+    session = requests.Session()
+    tree = load_wc_categories(session, url, auth)
+    tool_ids = tools_category_ids(tree)
+    LOG.info("Kategórie vetvy Náradie & Vybavenie: %d", len(tool_ids))
+
+    checked = Counter()
+    moved = Counter()
+    unresolved = []
+    samples = []
+    backup_records = []
+    pending_updates = []
+    pending_backups = []
+    verify_hits = []
+    write_errors = 0
+    written = 0
+
+    def flush():
+        nonlocal write_errors, written
+        if not pending_updates:
+            return
+        if apply:
+            r = req_retry(
+                session, "POST", f"{url}/wp-json/wc/v3/products/batch", auth,
+                json={"update": pending_updates}, timeout=60,
+            )
+            if r.status_code >= 400:
+                LOG.error("Batch zápis zlyhal HTTP %s: %s", r.status_code, (r.text or "")[:300])
+                write_errors += len(pending_updates)
+            else:
+                written += len(pending_updates)
+                backup_records.extend(pending_backups)
+            time.sleep(args.sleep)
+        else:
+            backup_records.extend(pending_backups)
+        pending_updates.clear()
+        pending_backups.clear()
+
+    for status in ("publish", "draft"):
+        for p in iter_status_products(session, url, auth, status, args.page_sleep):
+            name = str(p.get("name") or "").strip()
+            folded = _fold(name)
+            in_tools = product_in_tools(p, tool_ids)
+            if any(nd in folded for nd in VERIFY_NEEDLES):
+                verify_hits.append({
+                    "id": p.get("id"),
+                    "status": p.get("status") or status,
+                    "name": name[:140],
+                    "in_tools": in_tools,
+                    "categories": get_cat_names(p),
+                })
+            if not in_tools:
+                continue
+            checked[status] += 1
+            target = repair_false_tool_category(name)
+            if not target:
+                suspicious = re.search(
+                    r"originaln|pouzit|\bkluc\b|\bklic\b|kompresor|adapt|zdvihak|skrutkovac|sencom|\boe\b",
+                    folded,
+                )
+                if suspicious and len(unresolved) < 120:
+                    unresolved.append(f"[{status}] {name[:120]} | {get_cat_names(p)}")
+                continue
+            resolved = tree.resolve(target)
+            if not resolved:
+                unresolved.append(f"[{status}|missing-target] {name[:100]} -> {target}")
+                continue
+            cid, full_path = resolved
+            if full_path and full_path[0].lower() == NARADIE.lower():
+                continue
+            meta = get_meta_dict(p)
+            src = get_supplier(meta)
+            sku = str(p.get("sku") or "")
+            qa = check_category_qa(name, sku, src, [full_path[-1]])
+            if qa is not None:
+                unresolved.append(f"[{status}|qa-{qa}] {name[:90]} -> {' > '.join(full_path)}")
+                continue
+            path_str = " > ".join(full_path)
+            moved[status] += 1
+            moved[path_str] += 1
+            if len(samples) < 80:
+                samples.append(f"[{status}|{src}] {name[:90]} | {get_cat_names(p)} -> {path_str}")
+            old_hold = str(meta.get("_sg_hold_reason") or "")
+            new_hold = clean_hold_reason(old_hold)
+            upd = {"id": p["id"], "categories": [{"id": cid}]}
+            if status == "draft" and new_hold != old_hold:
+                upd["meta_data"] = [{"key": "_sg_hold_reason", "value": new_hold}]
+            pending_updates.append(upd)
+            pending_backups.append({
+                "id": p["id"],
+                "sku": sku,
+                "status": status,
+                "supplier": src,
+                "name": name[:160],
+                "before_categories": [
+                    {"id": c.get("id"), "name": _clean_cat_name(c.get("name") or "")}
+                    for c in (p.get("categories") or [])
+                ],
+                "after_categories": [{"id": cid, "name": full_path[-1], "path": path_str}],
+                "before_hold_reason": old_hold,
+                "after_hold_reason": new_hold if status == "draft" else old_hold,
+            })
+            if len(pending_updates) >= args.batch_size:
+                flush()
+    flush()
+
+    verify_after = []
+    if apply:
+        for hit in verify_hits:
+            r = req_retry(
+                session, "GET", f"{url}/wp-json/wc/v3/products/{hit['id']}", auth,
+                params={"_fields": "id,name,status,categories"},
+            )
+            if r.status_code >= 400:
+                verify_after.append({"id": hit["id"], "error": r.status_code})
+                continue
+            q = r.json()
+            verify_after.append({
+                "id": q.get("id"),
+                "status": q.get("status"),
+                "name": str(q.get("name") or "")[:140],
+                "in_tools": product_in_tools(q, tool_ids),
+                "categories": get_cat_names(q),
+            })
+            time.sleep(0.2)
+
+    summary = {
+        "applied": apply,
+        "checked_publish_in_tools": checked["publish"],
+        "checked_draft_in_tools": checked["draft"],
+        "moved_publish": moved["publish"],
+        "moved_draft": moved["draft"],
+        "written": written,
+        "errors": write_errors,
+        "targets": {k: v for k, v in moved.items() if k not in ("publish", "draft")},
+        "verify_before": verify_hits,
+        "verify_after": verify_after,
+        "unresolved_suspicious": unresolved,
+        "samples": samples,
+    }
+    Path(args.backup).write_text(
+        json.dumps({"applied": apply, "count": len(backup_records), "records": backup_records}, ensure_ascii=False, indent=1),
+        encoding="utf-8",
+    )
+    Path(args.report).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    LOG.info("=== AUDIT NÁRADIE (%s) ===", "APPLY" if apply else "DRY-RUN")
+    LOG.info("publish_in_tools=%d draft_in_tools=%d moved_publish=%d moved_draft=%d written=%d errors=%d",
+             checked["publish"], checked["draft"], moved["publish"], moved["draft"], written, write_errors)
+    LOG.info("targets: %s", json.dumps(summary["targets"], ensure_ascii=False))
+    LOG.info("--- presuny ---")
+    for line in samples:
+        LOG.info("  %s", line)
+    LOG.info("--- podozrivé bez istého cieľa ---")
+    for line in unresolved:
+        LOG.info("  %s", line)
+    LOG.info("--- overenie screenshotov PRED ---")
+    for hit in verify_hits:
+        LOG.info("  %s", json.dumps(hit, ensure_ascii=False))
+    if verify_after:
+        LOG.info("--- overenie screenshotov PO ---")
+        for hit in verify_after:
+            LOG.info("  %s", json.dumps(hit, ensure_ascii=False))
+    print("SG_TOOLS_AUDIT " + json.dumps({k: summary[k] for k in summary if k not in ("samples", "unresolved_suspicious")}, ensure_ascii=False), flush=True)
+    return 1 if write_errors else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Automatické zaraďovanie kategórií konceptov (0 € / bez AI).")
     ap.add_argument("--apply", action="store_true", help="Skutočne zapíš zmeny do WooCommerce (inak dry-run)")
@@ -700,7 +934,10 @@ def main() -> int:
     ap.add_argument("--max-minutes", type=float, default=50.0, help="Bezpečný časový limit behu v minútach")
     ap.add_argument("--backup", type=str, default="auto_cat_backup.json", help="Výstupný súbor zálohy before->after")
     ap.add_argument("--report", type=str, default="auto_cat_report.json", help="Výstupný JSON report")
+    ap.add_argument("--audit-tools", action="store_true", help="Audit a čistenie falošných dielov v Náradie & Vybavenie (publish + draft)")
     args = ap.parse_args()
+    if args.audit_tools:
+        return audit_tools(args)
 
     apply = bool(args.apply and not args.dry_run)
     sup_filter = args.supplier.strip().lower()

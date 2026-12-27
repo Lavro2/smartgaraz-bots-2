@@ -38,6 +38,14 @@ on:
         description: "Časový limit v minútach"
         required: false
         default: "50"
+      audit_tools:
+        description: "Audit/čistenie falošných dielov v Náradie & Vybavenie (publish + draft)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
   schedule:
     # 1× denne v noci o 03:10 UTC (04:10 SEČ) — pred ranným Promote drafts
     - cron: "10 3 * * *"
@@ -94,7 +102,12 @@ jobs:
             MODE="$IN_MODE"
             MAX_MIN="$IN_MAX_MIN"
           fi
+          AUDIT_FLAG=""
+          if [ "${{ github.event.inputs.audit_tools || 'false' }}" = "true" ]; then
+            AUDIT_FLAG="--audit-tools"
+          fi
           python bot/auto_categorize_drafts.py \
+            $AUDIT_FLAG \
             $MODE_FLAG \
             --limit "$LIMIT" \
             --scan-limit "$SCAN_LIMIT" \

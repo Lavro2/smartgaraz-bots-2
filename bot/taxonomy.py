@@ -1482,6 +1482,108 @@ def _strip_category_echo(text: str) -> str:
     return t
 
 
+
+import re
+import unicodedata
+
+
+def _fold_tool_name(s: str) -> str:
+    s = unicodedata.normalize("NFKD", str(s or "").lower())
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", s).strip()
+
+
+_HAND_TOOL_KEY = re.compile(
+    r"momentov|racn|\bracna\b|ockov|ockoploch|vidlic|imbus|\btorx\b|nastrc|gola|"
+    r"na olej|olejovy kluc|na kol|na svieck|na filtr|sada kluc|klucova sada|sada klic|"
+    r"francuz|hasak|trubkov|nastavitel|dynamometr|krizov|"
+    r"\b(yato|neo tools|neo-|rooks|beta|gedore|knipex|wera|stanley|toya|topex|ks tools|vorel|graphite)\b|"
+    r"\d+\s*mm\b"
+)
+_CAR_KEY_HINT = re.compile(
+    r"peugeot|citroen|\bpsa\b|\bds\s?[3-9]\b|\bvag\b|\bvw\b|volkswagen|audi|skoda|seat|"
+    r"bmw|mercedes|renault|ford|opel|toyota|fiat|nissan|hyundai|\bkia\b|volvo|dacia|"
+    r"\boe\b|originaln|pouzit|dialkov|transponder|planzet|zapalovan|key fob|novy original"
+)
+_VEHICLE_BRAND = re.compile(
+    r"peugeot|citroen|\bpsa\b|renault|\bvag\b|volkswagen|audi|skoda|seat|bmw|mercedes|"
+    r"ford|opel|toyota|fiat|nissan|hyundai|\bkia\b|volvo|dacia|dacia"
+)
+
+
+def repair_false_tool_category(name: str) -> Optional[List[str]]:
+    """Vráti správnu kategóriu dielu, ktorý sa falošne chytá do Náradie & Vybavenie.
+
+    None = nie je to známa falošná zhoda (môže to byť skutočné náradie).
+    """
+    n = _fold_tool_name(name)
+    if not n:
+        return None
+
+    # Autokľúč (diaľkový / OE), nie ručné náradie
+    if re.search(r"\b(kluc|klic)\b", n) and not _HAND_TOOL_KEY.search(n):
+        if _CAR_KEY_HINT.search(n) or (
+            re.match(r"^(kluc|klic)\b", n) and re.search(r"\d{3,}", n) and not re.search(r"\bmm\b", n)
+        ):
+            return ["Náhradné diely", "Karoséria & svetlá", "Zámky & kľúče"]
+
+    # Skrutkovací kryt / viečko / uzáver / zátka ≠ skrutkovač
+    if re.search(r"(skrutkovac|sroubovac)i\w*\s+(kryt|vieck|uzaver|zatk|veko|uzatvar)", n) or re.search(
+        r"(kryt|vieck|uzaver|zatk|veko)\w*\s+(skrutkovac|sroubovac)i", n
+    ):
+        if re.search(r"olej", n):
+            return ["Náhradné diely", "Motor & sanie", "Oleové pumpy & vypúšťacie skrutky"]
+        if re.search(r"paliv|nadrz", n):
+            return ["Náhradné diely", "Motor & sanie", "Palivové čerpadlá & vstreky"]
+        if re.search(r"chlad|expanz", n):
+            return ["Náhradné diely", "Chladenie & kúrenie", "Expanzné nádoby"]
+        return ["Náhradné diely", "Motor & sanie", "Tesnenia motora & sania"]
+
+    # Káblový adaptér / adaptérový kábel / SENCOM ≠ servisný adaptér
+    if re.search(r"adapt", n) and re.search(
+        r"kabel|kabl|sencom|konektor|zvazok|svazek|ziarov|zarovk|stierac|sterac", n
+    ):
+        if re.search(r"poist", n):
+            return ["Náhradné diely", "Elektro & senzory", "Relé & poistky"]
+        return ["Náhradné diely", "Elektro & senzory", "Káble & konektory"]
+    if re.search(r"poistkov\w* adapter|adapter\w*.{0,16}poist", n):
+        return ["Náhradné diely", "Elektro & senzory", "Relé & poistky"]
+
+    # Kompresor klimatizácie
+    if "kompresor" in n and re.search(r"klimatiz|\bklima\b|ac compressor|a/c compressor", n):
+        if not re.search(r"dielensk|plniac|servisn\w* stanic", n):
+            return ["Náhradné diely", "Chladenie & kúrenie", "Diely klimatizácie"]
+
+    # Kompresor vzduchového podvozku ≠ dielenský kompresor
+    if "kompresor" in n:
+        workshop = re.search(
+            r"dielensk|\b230\s*v|\b400\s*v|\b\d+\s*l\b|litrov|bezolej|olejovy kompresor|"
+            r"piestovy kompresor|tichy kompresor|prenosn\w* kompresor",
+            n,
+        )
+        part = re.search(
+            r"podvoz|odpruz|pneumatick\w* (system|odpruz|pero)|vzduchov\w* odpruz|arnott|wabco|"
+            r"\boe\b|originaln|pouzit",
+            n,
+        )
+        oe_num = re.search(r"\b\d{8,}\b", n)
+        if not workshop and (part or (oe_num and "vzduchov" in n) or (oe_num and _VEHICLE_BRAND.search(n))):
+            return ["Náhradné diely", "Náprava & podvozok", "Tlmiče & pružiny"]
+
+    # Zdvihák okna / zdvihák dverí (diel) ≠ dielenský zdvihák
+    if re.search(r"zdvihak|zvedak|\bhever\b", n):
+        workshop_jack = re.search(
+            r"hydraul|pojazdn|noznic|dielensk|pojazdny|\b\d+\s*t\b|\bton\b|nizkoprofil|panenka",
+            n,
+        )
+        windowish = re.search(r"okn|oken|dver|stahov|zvedac|zdvihac", n)
+        vehicleish = bool(_VEHICLE_BRAND.search(n) or re.search(r"\boe\b|originaln|pouzit|\b\d{6,}\b", n))
+        if not workshop_jack and (windowish or vehicleish):
+            return ["Náhradné diely", "Karoséria & svetlá", "Sťahovače okien"]
+
+    return None
+
+
 def match_keyword_category(raw_data: dict) -> Optional[List[str]]:
     """Match na name/sku/brand NAJPRV — description často obsahuje šum."""
     # Viskozita oleja má prioritu pred generickým „engine oil“
@@ -1499,6 +1601,11 @@ def match_keyword_category(raw_data: dict) -> Optional[List[str]]:
     if str(raw_data.get("source") or "").lower() in ("ideo", "tss"):
         _p = _ex.get("sg_category_path") or []
         return sanitize_category_path(_p) if _p else None
+
+    # Falošné zhody „kľúč / skrutkovač / adaptér / kompresor / zdvihák“ → diel, nie náradie.
+    _false_tool = repair_false_tool_category(str(raw_data.get("name") or ""))
+    if _false_tool:
+        return sanitize_category_path(list(_false_tool))
 
     primary = " ".join([
         str(raw_data.get("name") or ""),
