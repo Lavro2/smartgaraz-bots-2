@@ -108,6 +108,7 @@ def main() -> int:
     ap.add_argument("--backup", default="")
     ap.add_argument("--report", default="")
     ap.add_argument("--max-families", type=int, default=0)
+    ap.add_argument("--max-errors", type=int, default=25)
     a = ap.parse_args()
     s, base = wc_session()
     prods = fetch_ideo_products(s, base)
@@ -131,10 +132,20 @@ def main() -> int:
         n += 1
         if a.max_families and n > a.max_families:
             break
-        try:
-            vs = {v.sku: v for v in sup.parse_variants(url)}
-        except Exception as e:  # noqa: BLE001
-            rep["errors"].append(f"{url}: {e}")
+        vs = None
+        last_err = None
+        for attempt in range(2):
+            try:
+                vs = {v.sku: v for v in sup.parse_variants(url)}
+                break
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                if attempt == 0 and "404" not in str(e):
+                    time.sleep(2.0)
+                    continue
+                break
+        if vs is None:
+            rep["errors"].append(f"{url}: {last_err}")
             continue
         for p in plist:
             v = vs.get(str(p.get("sku", "")).upper())
@@ -170,8 +181,16 @@ def main() -> int:
                     rep["errors"].append(f"PUT {p['id']}: {r.status_code} {r.text[:120]}")
                 time.sleep(0.15)
     print(json.dumps({k: (v if not isinstance(v, list) else len(v)) for k, v in rep.items()}, ensure_ascii=False))
+    if rep["errors"]:
+        for err in rep["errors"][:25]:
+            print(f"::warning::ideo_unit_mode error: {err}")
+        if len(rep["errors"]) > 25:
+            print(f"::warning::ideo_unit_mode: ... a ďalších {len(rep['errors']) - 25} chýb")
     if a.report:
         Path(a.report).write_text(json.dumps(rep, ensure_ascii=False, indent=1), "utf-8")
+    if rep["errors"] and len(rep["errors"]) <= a.max_errors:
+        print(f"::warning::ideo_unit_mode: {len(rep['errors'])} chýb (<= limit {a.max_errors}), pokračujem na publish/SEO")
+        return 0
     return 0 if not rep["errors"] else 3
 
 
