@@ -1182,7 +1182,7 @@ def fetch_toyo_page(
     page: int,
     per_page: int = 100,
     timeout: float = 30.0,
-    retries: int = 4,
+    retries: int = 5,
 ) -> Tuple[List[Dict[str, Any]], int, int]:
     """Stiahne jednu stránku produktov z toyo-parts.pl Store API."""
     params = {"per_page": per_page, "page": page}
@@ -1211,7 +1211,9 @@ def fetch_toyo_page(
             return data, total, total_pages
         except Exception as exc:
             last_err = exc
-            time.sleep(min(20.0, 1.5 * (attempt + 1)))
+            wait_s = min(60.0, 5.0 * (2 ** attempt))
+            LOG.warning("toyo-parts.pl chyba na strane %d (pokus %d/%d): %s — čakám %.0fs", page, attempt + 1, retries, exc, wait_s)
+            time.sleep(wait_s)
     raise RuntimeError(f"Nepodarilo sa stiahnuť stranu {page} z toyo-parts.pl: {last_err}")
 
 
@@ -1535,6 +1537,7 @@ def run_sync_stock(args: argparse.Namespace) -> Dict[str, Any]:
             completed_scan = True
             break
         page += 1
+        time.sleep(0.5)
 
     if not completed_scan or len(live_instock_ids) == 0:
         LOG.warning("sync-stock: neúplný sken (%d živých ID) — bezpečne preskakujem zmenu skladu.", len(live_instock_ids))
