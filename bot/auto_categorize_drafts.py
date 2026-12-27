@@ -712,20 +712,24 @@ def product_in_tools(p: Dict[str, Any], tool_ids: set) -> bool:
     return any(n in tool_names for n in names)
 
 
-def iter_status_products(session, url, auth, status: str, page_sleep: float):
+def iter_status_products(session, url, auth, status: str, page_sleep: float, category_id=None):
     page = 1
     fields = "id,name,sku,status,categories,short_description,meta_data"
     while True:
+        params = {
+            "status": status,
+            "per_page": 100,
+            "page": page,
+            "orderby": "id",
+            "order": "desc",
+            "_fields": fields,
+        }
+        if category_id:
+            # WooCommerce filter: len produkty v danej kategórii (vrátane podkategórií)
+            params["category"] = str(int(category_id))
         r = req_retry(
             session, "GET", f"{url}/wp-json/wc/v3/products", auth,
-            params={
-                "status": status,
-                "per_page": 100,
-                "page": page,
-                "orderby": "id",
-                "order": "desc",
-                "_fields": fields,
-            },
+            params=params,
         )
         r.raise_for_status()
         items = r.json()
@@ -792,8 +796,29 @@ def audit_tools(args) -> int:
         pending_updates.clear()
         pending_backups.clear()
 
+    # Načítaj LEN produkty z vetvy Náradie & Vybavenie (WC parameter category=<id>),
+    # nie všetkých 60 000+ produktov. Prejdi všetky ID vetvy a deduplikuj podľa product id.
+    scan_cat_ids = sorted(int(c) for c in tool_ids)
+    if not scan_cat_ids:
+        LOG.error("Nenašli sa ID kategórií vetvy Náradie & Vybavenie – audit zastavený.")
+        return 1
+    LOG.info("Filter category= pre ID: %s", scan_cat_ids)
+    fetched = Counter()
+    kept_in_tools = {"publish": [], "draft": []}
+
+    def iter_tools_products(status):
+        seen_ids = set()
+        for cat_id in scan_cat_ids:
+            for it in iter_status_products(session, url, auth, status, args.page_sleep, category_id=cat_id):
+                pid = it.get("id")
+                if pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                yield it
+
     for status in ("publish", "draft"):
-        for p in iter_status_products(session, url, auth, status, args.page_sleep):
+        for p in iter_tools_products(status):
+            fetched[status] += 1
             name = str(p.get("name") or "").strip()
             folded = _fold(name)
             in_tools = product_in_tools(p, tool_ids)
@@ -810,6 +835,7 @@ def audit_tools(args) -> int:
             checked[status] += 1
             target = repair_false_tool_category(name)
             if not target:
+                kept_in_tools[status].append(f"[{status}] {p.get('id')} | {name[:120]} | {get_cat_names(p)}")
                 suspicious = re.search(
                     r"originaln|pouzit|\bkluc\b|\bklic\b|kompresor|adapt|zdvihak|skrutkovac|sencom|\boe\b",
                     folded,
@@ -882,6 +908,8 @@ def audit_tools(args) -> int:
 
     summary = {
         "applied": apply,
+        "fetched_publish_by_category_filter": fetched["publish"],
+        "fetched_draft_by_category_filter": fetched["draft"],
         "checked_publish_in_tools": checked["publish"],
         "checked_draft_in_tools": checked["draft"],
         "moved_publish": moved["publish"],
@@ -892,6 +920,7 @@ def audit_tools(args) -> int:
         "verify_before": verify_hits,
         "verify_after": verify_after,
         "unresolved_suspicious": unresolved,
+        "kept_in_tools": kept_in_tools,
         "samples": samples,
     }
     Path(args.backup).write_text(
@@ -906,6 +935,11 @@ def audit_tools(args) -> int:
     LOG.info("--- presuny ---")
     for line in samples:
         LOG.info("  %s", line)
+    LOG.info("Načítané cez category filter: publish=%d draft=%d", fetched["publish"], fetched["draft"])
+    for st in ("publish", "draft"):
+        LOG.info("--- ostávajú v Náradie & Vybavenie (%s): %d ---", st, len(kept_in_tools[st]))
+        for line in kept_in_tools[st]:
+            LOG.info("  %s", line)
     LOG.info("--- podozrivé bez istého cieľa ---")
     for line in unresolved:
         LOG.info("  %s", line)
