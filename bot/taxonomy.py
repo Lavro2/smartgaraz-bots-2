@@ -1520,6 +1520,13 @@ def repair_false_tool_category(name: str) -> Optional[List[str]]:
     if not n:
         return None
 
+    # Servisný „kľúč na …“ (kľúč na kryt olejového filtra, na tlmenie vibrácií, na turbodúchadlo…)
+    # je náradie – okrem OE dielu vozidla (napr. kľúč na navijak náhradnej pneumatiky OE Renault).
+    if re.search(r"\b(kluc|klic)\s+na\b", n) and not re.search(
+        r"originaln|pouzit|\boe\b|dialkov|zapalovan", n
+    ):
+        return None
+
     # Autokľúč (diaľkový / OE), nie ručné náradie
     if re.search(r"\b(kluc|klic)\b", n) and not _HAND_TOOL_KEY.search(n):
         if _CAR_KEY_HINT.search(n) or (
@@ -1549,9 +1556,9 @@ def repair_false_tool_category(name: str) -> Optional[List[str]]:
     if re.search(r"poistkov\w* adapter|adapter\w*.{0,16}poist", n):
         return ["Náhradné diely", "Elektro & senzory", "Relé & poistky"]
 
-    # Kompresor klimatizácie
+    # Kompresor klimatizácie (sťahovák spojky kompresora = náradie)
     if "kompresor" in n and re.search(r"klimatiz|\bklima\b|ac compressor|a/c compressor", n):
-        if not re.search(r"dielensk|plniac|servisn\w* stanic", n):
+        if not re.search(r"dielensk|plniac|servisn\w* stanic|stahovak|stahovac|naradie|kluc", n):
             return ["Náhradné diely", "Chladenie & kúrenie", "Diely klimatizácie"]
 
     # Kompresor vzduchového podvozku ≠ dielenský kompresor
@@ -1580,6 +1587,60 @@ def repair_false_tool_category(name: str) -> Optional[List[str]]:
         vehicleish = bool(_VEHICLE_BRAND.search(n) or re.search(r"\boe\b|originaln|pouzit|\b\d{6,}\b", n))
         if not workshop_jack and (windowish or vehicleish):
             return ["Náhradné diely", "Karoséria & svetlá", "Sťahovače okien"]
+
+    # Elektrický sťahovák okna / motor sťahováka (diel) – nie sťahovák ako náradie
+    if re.search(r"elektrick\w* stahovak|motor\w* stahovak", n) and not re.search(
+        r"sada stahovak|suprava stahovak|naradie|kliest", n
+    ):
+        return ["Náhradné diely", "Karoséria & svetlá", "Sťahovače okien"]
+
+    # Spojovací diel vedenia ostrekovačov
+    if re.search(r"ostrekovac", n) and re.search(r"spojovac\w* diel|vedenia|hadic", n) and not re.search(
+        r"naradie|kliest", n
+    ):
+        return ["Náhradné diely", "Karoséria & svetlá", "Stierače"]
+
+    # Adaptér stierača (Valeo Clip, 3RG Adaptér utierka)
+    if re.search(r"valeo clip|adapt\w*\W+utierk|adapter stierac|adapter sterac", n):
+        return ["Náhradné diely", "Karoséria & svetlá", "Stierače"]
+
+    # Adaptér pumpy čistenia svetlometov
+    if "adapt" in n and re.search(r"cisteni\w* svetlomet|ostrekovac\w* svetlomet", n):
+        return ["Náhradné diely", "Karoséria & svetlá", "Svetlomety & svetlá"]
+
+    # Adaptér turbodúchadla (diel), nie kľúč na turbo
+    if "adapt" in n and re.search(r"turbodmychad|turboduchad|turbokompres", n) and not re.search(
+        r"\bkluc|klic|naradie", n
+    ):
+        return ["Náhradné diely", "Motor & sanie", "Turbá & sanie"]
+
+    # Adaptér spojkového valca (diel)
+    if re.search(r"adapt\w*\W+(pre\s+)?spojkov\w*\s+valec", n):
+        return ["Náhradné diely", "Spojka & prevodovka", "Spojkové sady"]
+
+    # Adaptér batérie k IBS senzoru
+    if "adapt" in n and re.search(r"\bibs\b", n):
+        return ["Náhradné diely", "Elektro & senzory", "Káble & konektory"]
+
+    # Ventil TPMS senzora / ventil pneumatického systému (diel)
+    if re.search(r"ventil\w*\s+(pre\s+)?tpms|tpms\s+senzor|ventil pneumatickeho systemu", n) and not re.search(
+        r"naradie|kluc|sada naradia|tester|merac", n
+    ):
+        return ["Náhradné diely", "Elektro & senzory", "Teplotné & tlakové čidlá"]
+
+    # CanBus adaptér do svetlometov (elektro diel)
+    if "adapt" in n and "canbus" in n and not re.search(r"diagnost|naradie", n):
+        return ["Náhradné diely", "Elektro & senzory", "Káble & konektory"]
+
+    # Tesnenie veka ventilov (diel motora)
+    if re.search(r"tesneni\w*\s+(veka|krytu)\s+ventil", n):
+        return ["Náhradné diely", "Motor & sanie", "Tesnenia motora & sania"]
+
+    # „Originálny diel … Adaptér“ = OE autodiel
+    if re.search(r"originaln\w* diel", n) and re.search(r"\badapter\b", n) and not re.search(
+        r"diagnost|naradie", n
+    ):
+        return ["Náhradné diely", "Elektro & senzory", "Káble & konektory"]
 
     return None
 
