@@ -122,6 +122,12 @@ def is_sane_assignment(name: str, target_path: List[str]) -> bool:
     # Výfuková vlna / pružina výfuku / tlmič výfuku nesmie ísť do podvozkových Tlmiče & pružiny
     if leaf == "tlmiče & pružiny" and re.search(r"vyfuk|tlumic.{0,12}vyfuk|vln[ay] do tlumic", n):
         return False
+    # Svetlomet / LED lampa nesmie ísť do Chladiace kvapaliny
+    if leaf == "chladiace kvapaliny" and re.search(r"svetlomet|lampa|reflektor|\bled\b", n):
+        return False
+    # Výplach / aditívum / čistič nesmie ísť do Motorové oleje
+    if leaf == "motorové oleje" and re.search(r"preplach|vyplach|flush|aditiv|prisad|cistic", n):
+        return False
     return True
 
 
