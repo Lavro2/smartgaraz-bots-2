@@ -119,6 +119,9 @@ def is_sane_assignment(name: str, target_path: List[str]) -> bool:
     # Spojka hadicová / výfuková nesmie ísť do 'Spojkové sady'
     if "spojkové sady" in leaf and re.search(r"vyfuk|hadic|rychlospojk|vzduch", n):
         return False
+    # Výfuková vlna / pružina výfuku / tlmič výfuku nesmie ísť do podvozkových Tlmiče & pružiny
+    if leaf == "tlmiče & pružiny" and re.search(r"vyfuk|tlumic.{0,12}vyfuk|vln[ay] do tlumic", n):
+        return False
     return True
 
 
@@ -196,7 +199,7 @@ PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
     # --- Brzdy ---
     (r"(prislusenstv|sada prislus|montaz\w* dil|pruzin).{0,40}(celist|celust)", [ND, B, "Bubnové brzdy & čeluste"]),
     (r"(prislusenstv|sada prislus).{0,40}(desti|dosti|klock)", [ND, B, "Brzdové doštičky"]),
-    (r"cidlo opotreb|snimac opotreb|varovny kontakt|vystrazny kontakt|kontakt opotreb|czujnik zuzycia|warnkontakt|wear sensor", [ND, B, "ABS senzory & čidlá"]),
+    (r"cidlo opotreb|snimac opotreb|indikator\\w* opotreb|varovny kontakt|vystrazny kontakt|kontakt opotreb|czujnik zuzycia|warnkontakt|wear sensor", [ND, B, "ABS senzory & čidlá"]),
     (r"brzdov\w* (desti|dosti)|\bdesticky\b|\bdosticky\b|sada brzdovych (desti|dosti)|klock\w* hamulc|bremsbelag|brake pad", [ND, B, "Brzdové doštičky"]),
     (r"brzdov\w* kotou|brzdov\w* kotuc|\bkotouc\w* brzd|tarcz\w* hamulc|bremsscheib|brake disc|brake rotor", [ND, B, "Brzdové kotúče"]),
     (r"(prachov\w*|kryc\w*|ochrann\w*) (stit|plech).{0,20}brzd|stit,? brzd|oslona tarcz|ankerblech", [ND, B, "Brzdové kotúče"]),
@@ -277,7 +280,7 @@ PART_RULES: List[Tuple[str, Optional[List[str]]]] = [
 
     # --- Chladenie & kúrenie ---
     (r"chladic oleje|olejov\w* chladic|chladic,? motorov\w* olej|chlodnica olej|olkuhler|oil cooler", [ND, CH, "Chladiče motora"]),
-    (r"chladic,? chlazen|chladic motor|chladic chlad|radiator|chladic, chlad|drzak,? chladic|chlodnica wody|wasserkuhler", [ND, CH, "Chladiče motora"]),
+    (r"chladic,? chlazen|chladic motor|chladic chlad|radiator|chladic, chlad|(drzak|drziak|ulozen|ulozenie),? chladic|chlodnica wody|wasserkuhler", [ND, CH, "Chladiče motora"]),
     (r"termostat|thermostat", [ND, CH, "Termostaty"]),
     (r"elektromotor\w*.{0,30}(ventilator|chladic)|ventilator chladic|ventilator|vetrak|visko|spojka ventil|wentylator chlodn|lufter", [ND, CH, "Ventilátory & spojky"]),
     (r"(priruba|trubka|potrubi|vedeni|hadic\w*|spojk\w*) chladiv|(vedeni|hadic|potrubi|trubk|priruba|spojk)\w*.{0,25}chlad\w* (kapalin|kvapalin)|hadic\w* chlad|chladic\w* hadic|priruba chlad|waz chlodn|kuhlerschlauch", [ND, CH, "Hadice chladenia"]),
