@@ -202,18 +202,19 @@ def new_ids(max_id_before: int) -> list:
     url = os.environ.get("WC_URL", "").rstrip("/")
     ids, page = [], 1
     while page < 200:
+        batch = None
         for wait in (0, 10, 30, 60):
             time.sleep(wait)
             try:
                 r = requests.get(f"{url}/wp-json/wc/v3/products", params={"per_page": 100, "page": page, "status": "any", "orderby": "id", "order": "desc", "_fields": "id"},
                                  auth=(os.environ.get("WC_CONSUMER_KEY", ""), os.environ.get("WC_CONSUMER_SECRET", "")), timeout=90)
                 if r.ok:
+                    batch = [int(x["id"]) for x in r.json()]  # ne-JSON odpoveď (HTML chyba) → ďalší pokus
                     break
             except Exception:
                 r = None
-        if r is None or not r.ok:
+        if batch is None:
             return ids
-        batch = [int(x["id"]) for x in r.json()]
         ids += [i for i in batch if i > max_id_before]
         if not batch or min(batch) <= max_id_before:
             return ids
@@ -236,18 +237,19 @@ def new_by_source(max_id_before: int) -> dict:
     out, page = {}, 1
     while page < 200:
         r = None
+        batch = None
         for wait in (0, 10, 30):
             time.sleep(wait)
             try:
                 r = requests.get(f"{url}/wp-json/wc/v3/products", params={"per_page": 100, "page": page, "status": "any", "orderby": "id", "order": "desc", "_fields": "id,meta_data"},
                                  auth=(os.environ.get("WC_CONSUMER_KEY", ""), os.environ.get("WC_CONSUMER_SECRET", "")), timeout=120)
                 if r.ok:
+                    batch = r.json()  # ne-JSON odpoveď (HTML chyba) → ďalší pokus
                     break
             except Exception:
                 r = None
-        if r is None or not r.ok:
+        if batch is None:
             return out
-        batch = r.json()
         for p in batch:
             if int(p["id"]) <= max_id_before:
                 continue
@@ -287,9 +289,9 @@ def main() -> int:
     code, host, needs_login = SUPPLIERS[slug]
     limit = a.limit if a.limit and a.limit > 0 else 0
 
-    from suppliers.hq_credentials import supplier_profile, supplier_login
-    prof = supplier_profile(slug)
+    from suppliers.hq_credentials import supplier_profile, supplier_login, hq_unreachable
     user, pwd = supplier_login(slug)
+    prof = supplier_profile(slug) if code == "generic" else {}
     pre = ENV_PREFIX[slug]
     if slug == "wurth":
         # Pri ochrane webu nečakaj 5 min/pokus — drží to 1 z 20 runner slotov.
@@ -300,6 +302,9 @@ def main() -> int:
         if slug == "wurth":
             os.environ["WURTH_B2B"] = "1"
     elif needs_login:
+        if hq_unreachable():
+            print("::error::HQ nedostupné – prihlásenie dodávateľa sa nepodarilo načítať, skúsi sa ďalší beh.", flush=True)
+            return result(False, "HQ nedostupné – skúsim neskôr", hq_unavailable=True)
         return result(False, "Chýba meno alebo heslo – doplň prihlásenie v HQ (Dodávatelia).")
     base_url = ""
     if code == "generic":
@@ -451,14 +456,19 @@ def main() -> int:
               "minutes": round((time.time() - t0) / 60, 1), "rounds": rounds, "mode": a.mode, "login": login_used, **pub}
     if slug == "lkq" and os.path.exists("/tmp/sg_lkq_login_failed"):
         return result(False, "Prihlásenie do LKQ počas behu zlyhalo – zvyšné úlohy som zastavil.", **counts)
-    if rc == 1 and shard:
-        rc = 0
+    # Shard: rc=1 sa už neprepisuje na úspech (Szekop 403 → catalog_shard spadol s rc=1 a beh hlásil „Hotovo“).
     if slug == "wurth" and a.mode == "full" and created == 0:
         blocked = ("ochrana webu" in out or "challenge" in out.lower()) and (
             "discover: 0 URL" in out or '"parsed": 0' in out or "crawl končím" in out)
         if blocked:
             return wurth_blocked_result(**counts)
     if rc != 0:
+        if shard and ("403 Client Error" in out or "403 Forbidden" in out):
+            print(f"::error::{slug}: web dodávateľa odmietol prístup (HTTP 403) – shard nič neimportoval.", flush=True)
+            return result(False, f"Web dodávateľa ({slug}) odmietol prístup (HTTP 403) – nič sa neimportovalo. Skúsi sa ďalší beh.",
+                          blocked=True, **counts)
+        if shard:
+            print(f"::error::{slug} shard {shard}: import skončil chybou (rc={rc}).", flush=True)
         bad = [l for l in out.splitlines() if l.strip() and ("ERROR" in l or "Error" in l or "Traceback" in l or "zlyhal" in l)]
         why = (bad[-1] if bad else (out.strip().splitlines() or ["neznáma chyba"])[-1])[-250:]
         if rc == 124:

@@ -24,26 +24,70 @@ ENV_NAMES = {
     "4cars": ("FOURCARS_USER", "FOURCARS_PASSWORD"),
 }
 
+# Opakovanie pri prechodnom výpadku HQ (429/5xx/sieť): 5 pokusov, ~2 min spolu.
+HQ_ATTEMPTS = int(os.environ.get("SG_HQ_ATTEMPTS", "5"))
+HQ_BACKOFF_S = (10, 20, 40, 50)
+HQ_BUDGET_S = 120
+_unreachable = False  # posledné volanie HQ zlyhalo (výpadok, nie chýbajúce údaje)
+
+
+def hq_unreachable() -> bool:
+    """True, ak posledné volanie HQ zlyhalo aj po opakovaní (HQ nedostupné)."""
+    return _unreachable
+
+
+def _marker(slug: str) -> str:
+    return "SG_HQ_CREDS_" + slug.upper().replace("-", "_")
+
+
 def _get(path: str, params: dict) -> dict | None:
+    global _unreachable
     tok = os.environ.get("HQ_SYNC_TOKEN", "").strip()
     if not tok:
         return None
+    import time
     url = f"{HQ_URL}{path}?{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}", "User-Agent": "smartgaraz-bot"})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        print(f"[hq] {path} {params} -> HTTP {e.code}, using env fallback", file=sys.stderr)
-    except Exception as e:  # network etc.
-        print(f"[hq] {path} unreachable ({type(e).__name__}), using env fallback", file=sys.stderr)
+    t0 = time.monotonic()
+    for n in range(1, HQ_ATTEMPTS + 1):
+        retry = True
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            _unreachable = False
+            return data if isinstance(data, dict) else {}
+        except urllib.error.HTTPError as e:
+            retry = e.code == 429 or e.code >= 500
+            why = f"HTTP {e.code}"
+        except Exception as e:  # network etc.
+            why = type(e).__name__
+        wait = HQ_BACKOFF_S[min(n - 1, len(HQ_BACKOFF_S) - 1)]
+        if not retry or n == HQ_ATTEMPTS or time.monotonic() - t0 + wait > HQ_BUDGET_S:
+            break
+        print(f"[hq] {path} {params} -> {why}, pokus {n}/{HQ_ATTEMPTS}, znova o {wait}s", file=sys.stderr)
+        time.sleep(wait)
+    _unreachable = retry  # 4xx (napr. 401/404) nie je výpadok HQ
+    print(f"[hq] {path} {params} -> {why}{' (po ' + str(n) + ' pokusoch)' if retry and n > 1 else ''}, using env fallback", file=sys.stderr)
     return None
 
 def supplier_profile(slug: str) -> dict:
     slug = slug.lower()
-    if slug not in _cache:
-        _cache[slug] = _get("/api/sync/credentials", {"supplier": slug}) or {}
-    return _cache[slug]
+    if slug in _cache:
+        return _cache[slug]
+    ue, pe = ENV_NAMES.get(slug, (f"{slug.upper()}_USER", f"{slug.upper()}_PASSWORD"))
+    # Rodičovský proces už načítal login z HQ a dal ho do env (+ značka) → podproces
+    # HQ znova nevolá (pri výpadku HQ by inak každý podproces čakal na opakovanie).
+    if os.environ.get(_marker(slug)) == "1" and os.environ.get(ue, "").strip() and os.environ.get(pe, "").strip():
+        _cache[slug] = {"username": os.environ[ue].strip(), "password": os.environ[pe].strip()}
+        return _cache[slug]
+    d = _get("/api/sync/credentials", {"supplier": slug})
+    if d is None:
+        return {}  # zlyhanie sa necachuje – ďalšie volanie to skúsi znova
+    _cache[slug] = d
+    if d.get("username") and d.get("password"):
+        os.environ[ue], os.environ[pe] = str(d["username"]), str(d["password"])
+        os.environ[_marker(slug)] = "1"
+    return d
 
 def supplier_login(slug: str) -> tuple[str, str]:
     p = supplier_profile(slug)
