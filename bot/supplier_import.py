@@ -348,6 +348,21 @@ def main() -> int:
                     print("[import] wurth: login form/challenge zlyhal — pokračujem public katalógom do konceptov", flush=True)
                     os.environ.pop("WURTH_B2B", None)
                     login_used = False
+                elif slug == "pro-tec":
+                    Path(f"/tmp/sg_{slug}_login_failed").write_text("x")
+                    diag = getattr(sup, "_login_diagnostic", {}) or {}
+                    detail = ""
+                    if diag:
+                        detail = (
+                            f" Diagnostika: {diag.get('stage')}, HTTP {diag.get('status')}, "
+                            f"stránka {diag.get('final')}, {diag.get('reason') or ''}"
+                        )
+                        if diag.get("error"):
+                            detail += f": {diag.get('error')}"
+                        detail += "."
+                    return result(False, "Pro-Tec nepotvrdil prihlásenie do B2B – nemusí ísť o nesprávne heslo. "
+                                         "Skúsil som to 2× (druhý pokus o pár minút); ďalší pokus som nerobil, "
+                                         "aby sa účet nezablokoval." + detail, login=True)
                 else:
                     Path("/tmp/sg_lkq_login_failed" if slug == "lkq" else f"/tmp/sg_{slug}_login_failed").write_text("x")
                     return result(False, "Nesprávne meno alebo heslo – skontroluj prihlásenie v HQ. "

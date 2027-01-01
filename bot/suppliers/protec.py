@@ -8,11 +8,12 @@ crawler sa prihlási a berie veľkoobchodné ceny (API netreba).
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
 from typing import List, Optional, Set
-from urllib.parse import urlparse
+from urllib.parse import quote, quote_plus, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -90,6 +91,67 @@ def detail_price_amount(soup) -> float:
     return 0.0
 
 
+def _login_location(url: object, base: str = "") -> str:
+    """Len cesta prihlasovacej stránky; bez query, fragmentu a používateľských údajov."""
+    try:
+        u = urlparse(urljoin(base, str(url or "")))
+        if not url:
+            return "-"
+        path = u.path or "/"
+        known = ("/login/", "/login", "/klient/", "/klient", "/logout/", "/logout",
+                 "/action/Customer/Login/", "/", "/registracia/")
+        normalized = path.lower().rstrip("/") + "/"
+        for k in known:
+            if k.lower().rstrip("/") + "/" == normalized:
+                return k
+        host = (u.hostname or "").lower()
+        return "<externá stránka>" if host and host not in ("www.pro-tec-slovakia.sk", "pro-tec-slovakia.sk") else "<iná stránka>"
+    except Exception:
+        return "<neznáma stránka>"
+
+
+def _login_clean(text: object, user: str, password: str) -> str:
+    out = str(text or "")
+    secrets = set()
+    for value in (user, password):
+        if value:
+            secrets.update({value, html.escape(value), html.escape(value, quote=False),
+                            quote(value, safe=""), quote_plus(value), json_dumps(value)})
+    for value in sorted(secrets, key=len, reverse=True):
+        out = re.sub(re.escape(value), "***", out, flags=re.I)
+    out = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "***", out)
+    out = re.sub(r"https?://\S+", "<url>", out)
+    out = re.sub(r"(?i)(csrf[\w-]*|token|session[\w-]*|password|heslo)\s*[:=]\s*\S+", r"\1=***", out)
+    out = re.sub(r"csrf_[A-Za-z0-9_-]+", "***", out)
+    out = re.sub(r"[A-Za-z0-9_-]{24,}", "***", out)
+    out = re.sub(r"[\x00-\x1f\x7f]", " ", out)
+    return re.sub(r"\s+", " ", out).strip()[:200]
+
+
+def json_dumps(value: str) -> str:
+    return json.dumps(value)[1:-1]
+
+
+def _login_page_error(resp) -> str:
+    if resp is None:
+        return ""
+    soup = BeautifulSoup(resp.text or "", "html.parser")
+    parts: List[str] = []
+    selector = (".messages, #messages, .message, .notice, .alert, .error, .error-message, "
+                ".form-error, .invalid-feedback, [role='alert']")
+    for el in soup.select(selector):
+        if el.find_parent(attrs={"class": re.compile(r"\b(messages|message|notice|alert|error)\b")}) or el.find_parent(id="messages"):
+            continue
+        text = el.get_text(" ", strip=True)
+        if text and text not in parts:
+            parts.append(text)
+    if not parts:
+        el = soup.find("h1") or soup.find("title")
+        if el:
+            parts.append(el.get_text(" ", strip=True))
+    return " | ".join(parts[:3])[:1000]
+
+
 class ProtecSupplier(LoginMixin, GenericSupplier):
     name = "pro-tec"
     base_url = "https://www.pro-tec-slovakia.sk"
@@ -99,6 +161,110 @@ class ProtecSupplier(LoginMixin, GenericSupplier):
         creds.setdefault("login_url", f"{self.base_url}/login/")
         super().__init__(base_url=self.base_url, http=http, credentials=creds, source_name="pro-tec")
         self._logged_in = False
+
+    def ensure_login(self) -> bool:
+        """Prihlásenie Pro-Tec (Shoptet) s CSRF tokenom a bezpečnou diagnostikou."""
+        if getattr(self, "_logged_in", False):
+            return True
+        creds = getattr(self, "credentials", {}) or {}
+        user = (creds.get("user") or "").strip()
+        password = (creds.get("password") or "").strip()
+        login_url = creds.get("login_url") or ""
+        self._login_diagnostic = {}
+        if not user or not password or not login_url:
+            self._login_diagnostic = {"stage": "credentials", "error": "chýbajú prihlasovacie údaje alebo URL"}
+            self._print_login_diagnostic()
+            return False
+
+        stage = "GET"
+        resp = None
+        csrf = "neznáme"
+        try:
+            page = self.http.get(login_url)
+            resp = page
+            soup = BeautifulSoup(page.text, "html.parser")
+            form = soup.select_one("form.login-form") or soup.find("form")
+            payload: dict = {}
+            post_url = login_url
+            if form:
+                action = form.get("action")
+                if action:
+                    post_url = urljoin(getattr(page, "url", "") or login_url, action)
+                for inp in form.find_all("input"):
+                    name = inp.get("name")
+                    if name:
+                        payload[name] = inp.get("value") or ""
+            payload["email"] = user
+            payload["password"] = password
+
+            # Shoptet vkladá CSRF token až JavaScriptom; súhlasy servera rešpektujeme rovnako ako prehliadač.
+            enabled = re.search(r"shoptet\.csrf\.enabled\s*=\s*(true|false)", page.text or "", re.I)
+            csrf = enabled.group(1).lower() if enabled else "neznáme"
+            if csrf == "true" and form is not None and "csrf-enabled" in (form.get("class") or []):
+                token = re.search(r"""shoptet\.csrf\.token\s*=\s*['"]([^'"]+)['"]""", page.text or "")
+                if token:
+                    payload["__csrf__"] = html.unescape(token.group(1))
+
+            stage = "POST"
+            resp = None
+            resp = self.http.post(post_url, data=payload)
+            final_url = (getattr(resp, "url", "") or "").lower()
+            body = (resp.text or "").lower()
+            still_login = (
+                "login" in final_url
+                or "prihlas" in final_url
+                or ('name="password"' in body and "logout" not in body)
+            )
+            self._logged_in = resp.status_code < 400 and not still_login
+            if self._logged_in:
+                return True
+            error = _login_page_error(resp)
+            reason = "web nepotvrdil prihlásenie"
+        except Exception as exc:
+            self._logged_in = False
+            failed_resp = getattr(exc, "response", None)
+            if failed_resp is not None:
+                resp = failed_resp
+            error = ""
+            if resp is not None:
+                try:
+                    error = _login_page_error(resp)
+                except Exception:
+                    error = ""
+            # Text výnimky môže obsahovať URL alebo údaje; stačí typ.
+            reason = type(exc).__name__
+            if resp is not None and getattr(resp, "status_code", 0) in (403, 429):
+                reason += " (prístup odmietnutý alebo obmedzený)"
+
+        try:
+            history = getattr(resp, "history", None) or []
+            redirects = []
+            for h in history[:5]:
+                loc = (getattr(h, "headers", {}) or {}).get("location") or (getattr(h, "headers", {}) or {}).get("Location") or ""
+                redirects.append({
+                    "status": h.status_code,
+                    "path": _login_location(loc, getattr(h, "url", "") or login_url),
+                })
+            final = _login_location(getattr(resp, "url", "") or "") if resp is not None else "-"
+            self._login_diagnostic = {
+                "stage": stage,
+                "status": getattr(resp, "status_code", None) if resp is not None else None,
+                "final": final,
+                "redirects": redirects,
+                "csrf": csrf,
+                "reason": reason,
+                "error": _login_clean(error, user, password),
+            }
+        except Exception:
+            self._login_diagnostic = {"stage": stage, "reason": reason}
+        self._print_login_diagnostic()
+        return False
+
+    def _print_login_diagnostic(self) -> None:
+        try:
+            print("[login] pro-tec: " + json.dumps(self._login_diagnostic, ensure_ascii=False), flush=True)
+        except Exception:
+            pass
 
     def _fetch_public_prices(self, url: str) -> tuple[float, float]:
         """Verejná stránka bez B2B cookies → (final_moc, list_moc).
