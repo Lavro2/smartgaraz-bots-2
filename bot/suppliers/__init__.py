@@ -27,6 +27,7 @@ from .linkentry import LinkentrySupplier
 from .jlm import JlmSupplier
 from .ideo import IdeoSupplier
 from .tss import TssSupplier
+from .skoda_diely import SkodaDielySupplier
 
 
 def _creds(prefix: str) -> Dict[str, str]:
@@ -121,6 +122,8 @@ def get_supplier(name: str, base_url: Optional[str] = None, category_url: Option
         return IdeoSupplier(http=http, credentials=_creds("IDEO"))
     if key in ("tss", "tssgroup", "tssgroup.sk", "tss-group"):
         return TssSupplier(http=http, credentials=_creds("TSS"))
+    if key in ("koda-diely-sk", "skoda-diely", "skoda-diely-sk", "skodadiely", "skoda-diely.sk"):
+        return SkodaDielySupplier(http=http, credentials={})
     if key in ("generic", "any", "custom") or base_url:
         return GenericSupplier(
             base_url=base_url or os.getenv("GENERIC_BASE_URL", ""),
@@ -145,5 +148,6 @@ AVAILABLE_SUPPLIERS = (
     "linkentry",
     "ideo",
     "tss",
+    "koda-diely-sk",
     "generic",
 )
