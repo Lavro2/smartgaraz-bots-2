@@ -1,4 +1,4 @@
-name: Supplier schedule (ideo + Pro-Tec + TSS)
+name: Supplier schedule (ideo + Pro-Tec + TSS + Škoda-diely.sk)
 # Repo B vlastní ideo a Pro-Tec. Noc: full import (len koncepty, skip existujúce SKU).
 # Deň: ceny + sklad existujúcich produktov. HQ load guard (shop_guard) platí.
 # ideo: CELÝ sortiment ideo.sk (Samuel 12.12.2026). Noc: job ideo-tree zostaví strom kategórií
@@ -191,3 +191,23 @@ jobs:
         with:
           path: .sg_state
           key: sg-state-${{ github.workflow }}-${{ github.job }}-${{ matrix.supplier || 'one' }}-${{ github.run_id }}
+
+  # Škoda-diely.sk prices and stock + fastest in-stock supplier for all suppliers.
+  # HQ also runs this incrementally every 5 minutes; the database lock prevents overlap.
+  skoda-diely:
+    if: github.event.schedule != '45 1 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    concurrency:
+      group: supplier-import-skoda-diely
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Refresh prices, stock and fastest supplier
+        env:
+          HQ_SYNC_TOKEN: ${{ secrets.HQ_SYNC_TOKEN }}
+          LIMIT: ${{ github.event.inputs.limit || '0' }}
+        run: python bot/skoda_diely_scheduled.py --minutes 180 --limit "$LIMIT"

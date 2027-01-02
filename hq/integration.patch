@@ -1,0 +1,28 @@
+--- a/hq/api/index.php
++++ b/hq/api/index.php
+@@ -43,6 +43,7 @@
+         case 'sgpub': require_once __DIR__ . '/../lib/shopcfg.php'; sgcfg_public(); break;
+         case 'sec': require_once __DIR__ . '/../lib/security.php'; route_sec($seg, $method); break;
+         case 'sync':
++            if (($seg[1] ?? '') === 'multi-suppliers') { require_once __DIR__ . '/../lib/multi-suppliers.php'; ms_sync($method); break; }
+             if (($seg[1] ?? '') === 'suppliers' && $method === 'GET') {
+                 $s = (string)cfg('cron_secret'); $given = preg_replace('/^Bearer\s+/i', '', req_header('Authorization'));
+                 if ($s === '' || !hash_equals($s, (string)$given)) { err_out('unauthorized', 401); break; }
+@@ -384,6 +385,7 @@
+     $g = $_GET; $f = filters_from($g); $page = max(1, (int)($g['page'] ?? 1));
+     switch ($p[0] ?? '') {
+         case 'security': require_once __DIR__ . '/../lib/security.php'; route_security_get($p); return;
++        case 'multi-suppliers': require_once __DIR__ . '/../lib/multi-suppliers.php'; ms_hq($g); return;
+         case 'sgcfg': require_once __DIR__ . '/../lib/shopcfg.php'; sgcfg_admin_get($g); return;
+         case 'iplog': iplog_route_hq(); return; // HK-101: IP a návštevy zákazníka / objednávky / návštevy
+         case 'overview':
+--- a/hq/lib/cron.php
++++ b/hq/lib/cron.php
+@@ -20,5 +20,6 @@
+     $tss = ''; try { require_once __DIR__ . '/tss.php'; $tss = tss_cron(); } catch (Throwable $e) { $tss = 'chyba: ' . $e->getMessage(); }
+     $sec = []; try { require_once __DIR__ . '/security.php'; $sec = sec_cron(); } catch (Throwable $e) { $sec = 'chyba: ' . $e->getMessage(); }
+     $lvv = []; try { require_once __DIR__ . '/lavrodoc.php'; $lvv = lvv_run(30000, 45.0); } catch (Throwable $e) { $lvv = 'chyba: ' . $e->getMessage(); }
+-    return ['deleted_sessions' => $del, 'ip_retention' => $iplog, 'sync' => $sync, 'invoices' => $inv, 'suppliers' => $sup, 'coverage' => $cov, 'packeta' => $pkc, 'tss' => $tss, 'security' => $sec, 'lavrodoc_verify' => $lvv];
++    $ms = []; try { require_once __DIR__ . '/multi-suppliers.php'; $ms = ms_cron(); } catch (Throwable $e) { $ms = 'chyba: ' . $e->getMessage(); error_log('multi-suppliers: ' . $e->getMessage()); }
++    return ['deleted_sessions' => $del, 'ip_retention' => $iplog, 'sync' => $sync, 'invoices' => $inv, 'suppliers' => $sup, 'coverage' => $cov, 'packeta' => $pkc, 'tss' => $tss, 'security' => $sec, 'lavrodoc_verify' => $lvv, 'multi_suppliers' => $ms];
+ }

@@ -29,9 +29,11 @@ SUPPLIERS = {
     "ptak-mopar": ("generic", "", False),
     "ideo": ("ideo", "ideo.sk", True),
     "tss": ("tss", "tssgroup.sk", True),
+    "koda-diely-sk": ("koda-diely-sk", "skoda-diely.sk", False),
+    "skoda-diely": ("koda-diely-sk", "skoda-diely.sk", False),
 }
 ENV_PREFIX = {"lkq": "LKQ", "wurth": "WURTH", "szekop": "SZEKOP", "pro-tec": "PROTEC",
-              "jlm": "JLM", "metabond": "METABOND", "ptak-mopar": "GENERIC", "ideo": "IDEO", "tss": "TSS"}
+              "jlm": "JLM", "metabond": "METABOND", "ptak-mopar": "GENERIC", "ideo": "IDEO", "tss": "TSS", "koda-diely-sk": "SKODA_DIELY", "skoda-diely": "SKODA_DIELY"}
 BUDGET_S = int(os.environ.get("SG_IMPORT_BUDGET_S", str(int(4.5 * 3600))))
 
 
@@ -286,6 +288,13 @@ def main() -> int:
         return result(False, f"Neznámy dodávateľ „{slug}“ – bot preň ešte nie je.")
     code, host, needs_login = SUPPLIERS[slug]
     limit = a.limit if a.limit and a.limit > 0 else 0
+    if code == "koda-diely-sk":
+        # Škoda-diely.sk: verejné stránky bez prihlásenia; vlastný import s checkpointom (HK-103).
+        cmd = [sys.executable, str(ROOT / "import_skoda_diely.py"), "prices" if a.mode == "prices" else "import", "--apply"]
+        if limit:
+            cmd += ["--limit", str(limit)]
+        rc, out = run(cmd, {**os.environ})
+        return result(rc == 0, f"Škoda-diely.sk ({a.mode}): " + ("hotovo" if rc == 0 else f"chyba rc={rc}"))
 
     from suppliers.hq_credentials import supplier_profile, supplier_login
     prof = supplier_profile(slug)
