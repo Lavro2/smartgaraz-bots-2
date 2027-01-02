@@ -72,4 +72,12 @@ def normalize_part_name(name: str) -> str:
     # "AS-PL alternátor" → "AS-PL Alternátor" (typ dielu s veľkým písmenom za značkou)
     out = re.sub(r"(?<=\s)alternátor\b", "Alternátor", out) if re.match(r"^\S+\s+alternátor\b", out) else out
     out = re.sub(r"\s{2,}", " ", out).strip()
+    try:
+        from cz_sk_product_names import fix as _cz_sk_fix  # HK-104: české/poľské slová → slovenčina
+
+        fixed = _cz_sk_fix(out)
+        if fixed:
+            out = fixed
+    except Exception:
+        pass
     return out

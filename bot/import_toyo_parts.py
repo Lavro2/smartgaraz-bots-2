@@ -1248,6 +1248,14 @@ def save_state_atomic(path: str, state: Dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # WooCommerce REST klient (len mimo --dry-run)
 # ---------------------------------------------------------------------------
+
+def oem_all_from_meta(meta_data: List[Dict[str, Any]]) -> str:
+    """Vráti OE čísla z payloadu (prázdny reťazec, ak dodávateľ žiadne neuvádza)."""
+    for m in meta_data or []:
+        if m.get("key") == "_sg_oe_numbers":
+            return str(m.get("value") or "").strip()
+    return ""
+
 class SmartGarazWC:
     """Ľahký WooCommerce REST v3 klient s shop_guard.wait_if_slow() a cache kategórií."""
 
@@ -1337,6 +1345,11 @@ class SmartGarazWC:
                 "categories": payload.get("categories", []),
                 "meta_data": payload["meta_data"],
             }
+            if not oem_all_from_meta(payload["meta_data"]):
+                # HK-104: dodávateľ OE neuvádza – neprepíš OE doplnené z iného zdroja (napr. zo štítku na fotke).
+                update_body["meta_data"] = [
+                    m for m in payload["meta_data"] if m.get("key") not in ("_sg_oe_numbers", "_sg_oem")
+                ]
             res = self._req("PUT", f"products/{pid}", json=update_body)
             self._remember_indexnow(res)
             return pid

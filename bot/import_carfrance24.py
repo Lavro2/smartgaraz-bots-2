@@ -808,6 +808,9 @@ def build_product_record(
     if primary_oem:
         meta_data.append({"key": "_oem_number", "value": primary_oem})
         meta_data.append({"key": "_oem_numbers", "value": ", ".join(oems)})
+        # HK-104: jednotné OE pole, ktoré zobrazuje stránka produktu a podľa ktorého sa vyhľadáva.
+        meta_data.append({"key": "_sg_oe_numbers", "value": "|".join(oems)})
+        meta_data.append({"key": "_sg_oem", "value": primary_oem})
     if ean:
         meta_data.append({"key": "_ean", "value": ean})
     if producer:
