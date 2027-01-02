@@ -84,6 +84,8 @@ def build_wc_payload(offer, pricing) -> Dict:
         {"key": "supplier_url", "value": offer.supplier_url},
         {"key": "_supplier_source", "value": offer.source},
         {"key": "_last_b2b_sync", "value": time.strftime("%Y-%m-%d %H:%M:%S")},
+        # Dodávateľ produkt znova ponúka → zruš príznak „už nie je v ponuke“.
+        {"key": "_sg_supplier_gone", "value": ""},
     ]
     if "pro-tec" in str(offer.source or "").lower() or "protec" in str(offer.source or "").lower():
         from suppliers.protec import PARSER_VERSION
@@ -136,6 +138,27 @@ def build_wc_payload(offer, pricing) -> Dict:
         if offer.name:
             payload["name"] = offer.name
     return payload
+
+
+
+def _gone_check_and_mark(wc, product, supplier_url, exc=None, dry_run=False) -> bool:
+    """Dodávateľ produkt už neponúka (404 / vyradený) → Nedostupné, stránka ostáva zverejnená."""
+    try:
+        from supplier_gone import already_gone, check_gone, gone_payload
+        if already_gone(product):
+            return True
+        if check_gone(supplier_url, exc) is not True:
+            return False
+        meta = {m.get("key"): m.get("value") for m in product.get("meta_data") or [] if isinstance(m, dict)}
+        sup = str(meta.get("_supplier_source") or "")
+        body = gone_payload(product, sup)
+        if not dry_run:
+            wc.upsert_product(int(product["id"]), {k: v for k, v in body.items() if k != "id"})
+        LOGGER.info("🚫 ID %s: dodávateľ produkt už neponúka → nedostupné", product.get("id"))
+        return True
+    except Exception as exc2:  # noqa: BLE001
+        LOGGER.warning("gone check ID %s: %s", product.get("id"), exc2)
+        return False
 
 
 def find_wc_product(wc: WooCommerceClient, sku: str = "", supplier_url: str = "") -> Optional[dict]:
@@ -439,7 +462,10 @@ def sync_existing_by_skus(wc: WooCommerceClient, code: str, limit: int, dry_run:
                     supplier_by_host[host] = supplier
                 offer = supplier.fetch_offer(supplier_url)
                 if not offer:
-                    stats["failed"] += 1
+                    if _gone_check_and_mark(wc, product, supplier_url, None, dry_run):
+                        stats["gone"] = stats.get("gone", 0) + 1
+                    else:
+                        stats["failed"] += 1
                 else:
                     offer.sku = offer.sku or sku
                     offer.name = offer.name or product.get("name") or ""
@@ -457,8 +483,11 @@ def sync_existing_by_skus(wc: WooCommerceClient, code: str, limit: int, dry_run:
                             stats["skipped"] += 1
                         time.sleep(sleep)
             except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("ID %s zlyhalo: %s", product.get("id"), exc)
-                stats["failed"] += 1
+                if _gone_check_and_mark(wc, product, supplier_url, exc, dry_run):
+                    stats["gone"] = stats.get("gone", 0) + 1
+                else:
+                    LOGGER.warning("ID %s zlyhalo: %s", product.get("id"), exc)
+                    stats["failed"] += 1
             _cursor_save(code, sku, stats)
             if stats["done"] % 50 == 0:
                 print("SG_PROGRESS " + json.dumps(stats), flush=True)
@@ -514,7 +543,10 @@ def sync_existing_wc(
                 supplier_by_host[host] = supplier
             offer = supplier.fetch_offer(supplier_url)
             if not offer:
-                stats["failed"] += 1
+                if _gone_check_and_mark(wc, product, supplier_url):
+                    stats["gone"] = stats.get("gone", 0) + 1
+                else:
+                    stats["failed"] += 1
                 return
             offer.sku = offer.sku or product.get("sku") or ""
             offer.name = offer.name or product.get("name") or ""
@@ -524,8 +556,11 @@ def sync_existing_wc(
             else:
                 stats["skipped"] += 1
         except Exception as exc:
-            LOGGER.warning("ID %s zlyhalo: %s", product.get("id"), exc)
-            stats["failed"] += 1
+            if _gone_check_and_mark(wc, product, supplier_url, exc, dry_run):
+                stats["gone"] = stats.get("gone", 0) + 1
+            else:
+                LOGGER.warning("ID %s zlyhalo: %s", product.get("id"), exc)
+                stats["failed"] += 1
 
     status_param = (status or "publish").strip().lower()
     if status_param not in ("publish", "draft", "pending", "private", "any"):

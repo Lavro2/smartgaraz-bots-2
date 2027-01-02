@@ -236,6 +236,11 @@ def meta_of(p: Dict[str, Any]) -> Dict[str, Any]:
 def classify_existing(p: Dict[str, Any], m: Dict[str, Any]) -> Optional[Dict[str, str]]:
     """Existujúci WC produkt (bez nového fetchu u dodávateľa)."""
     src = str(m.get("_supplier_source") or m.get("_sg_supplier") or "").lower()
+    # Dodávateľ produkt už neponúka (404 / vyradený) — Nedostupné držíme, kým ho synchronizácia
+    # znova nenájde u dodávateľa (vtedy príznak _sg_supplier_gone zmaže). Inak by backfill
+    # zo starého údaja o dodaní („bežne do 48h“) produkt znova spravil objednateľným.
+    if str(m.get("_sg_supplier_gone") or "").strip():
+        return _result("na", str(m.get("_sg_avail_src") or "Dodávateľ: produkt už nie je v ponuke"))
     if src.startswith("wurth") or src.startswith("würth"):
         st = p.get("stock_status")
         if st == "outofstock" and m.get("_sg_avail_oos") == "1":
